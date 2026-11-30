@@ -159,17 +159,30 @@ async def extraer_partidos_pagina(page) -> list[dict]:
                     }
 
                     const pabellon = c[5] ? c[5].textContent.trim() : '';
-                    const ml = ptL && !isNaN(parseInt(ptL)) ? parseInt(ptL) : null;
-                    const mv = ptV && !isNaN(parseInt(ptV)) ? parseInt(ptV) : null;
+                    const puntos = texto => {
+                        if (/^[0-9]{1,3}$/.test(texto)) return Number(texto);
+                        if (/[0-9]/.test(texto)) throw new Error('Marcador ilegible en el calendario FAB');
+                        return null;
+                    };
+                    const ml = puntos(ptL);
+                    const mv = puntos(ptV);
 
                     if ((ml === null) !== (mv === null)) throw new Error('Marcador incompleto en el calendario FAB');
 
+                    // Un eventual 0–0 sólo acredita el cierre si la fila también lo declara.
+                    const cierre = ml === 0 && mv === 0 && [fila, ...fila.querySelectorAll(
+                        '[data-estado], [aria-label], [title], .estado'
+                    )].some(el => [
+                        el.getAttribute('data-estado'), el.getAttribute('aria-label'), el.getAttribute('title'),
+                        el.matches('.estado') ? el.textContent : null,
+                    ].some(texto => /^(?:partido finalizado|finalizado|resultado final)$/i.test((texto || '').trim())));
                     resultados.push({
                         local, visitante,
                         marcador_local: ml, marcador_visitante: mv,
                         fecha, hora, pabellon,
                         es_resultado: ml !== null && mv !== null,
                         jornada: jornadaText,
+                        ...(cierre ? {finalizado_explicito: true} : {}),
                     });
                 });
             });

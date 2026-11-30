@@ -39,6 +39,7 @@ Los horarios de los workflows usan `timezone: Europe/Madrid`:
 | Calendario completo | Cada día a las **12:17** y **23:47** |
 | Detector ligero | Cada 10 minutos, de **07:07 a 01:57**, todos los días |
 | Navegador de resultados | Solo cuando el detector encuentra consultas vencidas |
+| Marcadores pendientes de ADESA en CLUB | Cada día a las **09:37**, **13:37**, **17:37** y **21:37**, hora de Madrid |
 
 La primera consulta espera hasta **hora publicada + `match_duration_hours`**
 (actualmente una hora). El comienzo del partido se deduce de su horario publicado;
@@ -70,6 +71,23 @@ Agotar el presupuesto deja el partido en `esperando_resultado`; nunca se deduce
 `aplazado` por el resultado de otros partidos. Los dos generales diarios siguen
 recogiendo resultados tardíos. Cambiar la hora publicada reinicia los reintentos.
 
+### Recuperación de marcadores en CLUB
+
+El workflow `3-marcadores-club.yml` consulta los partidos pendientes de la temporada
+en la copia de CLUB. Funciona incluso cuando CENTRAL está restringida y también
+recupera marcadores que la FAB publica tarde. Requiere el secreto dedicado
+`FAB_MARCADORES_TOKEN` para leer candidatos y entregar marcadores en
+`https://adesa80.com/api/jobs/marcadores-fab`. Sólo prepara Chromium si hay candidatos.
+
+Cada pasada lee hasta 12 grupos y rota el primero. Comprueba únicamente los
+calendarios públicos de las competiciones incluidas en `team_config.json`.
+Deben coincidir categoría, fase, grupo, fecha y ambos equipos en el mismo orden,
+además de la jornada cuando consta en los dos sitios. Una fila ambigua o un
+marcador parcial quedan para revisión. Un 0–0 requiere una declaración explícita
+de finalización en esa misma fila. Con acceso restringido por la FAB, la pasada
+se detiene y el registro de GitHub indica la causa. Cada resultado confirmado se
+entrega por separado para que una corrección concurrente afecte sólo a ese partido.
+
 ## Coste y fiabilidad
 
 - Dos pasadas generales al día frente a las cuatro anteriores: **50 % menos pasadas**.
@@ -79,7 +97,7 @@ recogiendo resultados tardíos. Cambiar la hora publicada reinicia los reintento
   se limitan al primer y último intento, con caché por fase durante la ejecución.
 - No hay commits automáticos de estado. Supabase es la fuente de reintentos de CI;
   un fallo de persistencia hace fallar la ejecución, evitando reinicios silenciosos.
-- Los workflows comparten una cola serial (`queue: max`) para evitar escrituras simultáneas
+- Los workflows de CENTRAL comparten una cola serial (`queue: max`) para evitar escrituras simultáneas
   y conservar los scrapeos generales pendientes. [Colas de GitHub Actions](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
 - La huella de contenido solo se confirma después de persistir el grupo correctamente.
   La versión nueva de la huella fuerza una primera sincronización para reparar posibles
