@@ -29,6 +29,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Comprobar disponibilidad de CENTRAL
+        env:
+          CENTRAL_SUPABASE_URL: ${{ secrets.CENTRAL_SUPABASE_URL }}
+          CENTRAL_SUPABASE_SERVICE_KEY: ${{ secrets.CENTRAL_SUPABASE_SERVICE_KEY }}
+        run: python3 scraper_precheck.py --comprobar-central
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:

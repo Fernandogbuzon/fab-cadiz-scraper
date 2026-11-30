@@ -6,7 +6,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 
 import scraper_precheck as precheck
@@ -72,6 +72,23 @@ class RestRowsTests(unittest.TestCase):
         with patch.object(precheck, "urlopen", side_effect=URLError("unavailable")):
             with self.assertRaises(URLError):
                 precheck.rest_rows("matches", {})
+
+    def test_probe_reads_no_match_rows_and_does_not_count_the_table(self):
+        with patch.object(precheck, "urlopen", return_value=Response([])) as request:
+            precheck.comprobar_central()
+        request.assert_called_once()
+        consulta = request.call_args.args[0]
+        self.assertEqual(parse_qs(urlparse(consulta.full_url).query), {"select": ["match_key"], "limit": ["0"]})
+        self.assertIsNone(consulta.get_header("Prefer"))
+
+    def test_402_is_identified_without_logging_raw_provider_content(self):
+        for reason, label in (("exceed_egress_quota", "transferencia"), ("overdue_payment", "HTTP 402")):
+            body = io.BytesIO(json.dumps({"message": reason + " unexpected-provider-detail"}).encode())
+            error = HTTPError("https://example.invalid/", 402, "Payment Required", {}, body)
+            with self.subTest(reason=reason), patch.object(precheck, "urlopen", side_effect=error):
+                with self.assertRaisesRegex(RuntimeError, label) as raised:
+                    precheck.rest_rows("matches", {})
+                self.assertNotIn("unexpected-provider-detail", str(raised.exception))
 
     def test_unexpected_response_fails(self):
         with patch.object(precheck, "urlopen", return_value=Response({"message": "failure"})):
