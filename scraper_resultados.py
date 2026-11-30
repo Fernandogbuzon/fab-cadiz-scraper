@@ -33,7 +33,10 @@ from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
-from scraper_common import build_lookup_key, es_equipo_del_club, fecha_iso, fecha_key, parse_fecha_hora, slugify as _shared_slugify
+from scraper_common import (
+    build_lookup_key, es_equipo_del_club, extraer_partidos_pagina, fecha_iso,
+    fecha_key, parse_fecha_hora, slugify as _shared_slugify,
+)
 from scraper_schedule import MADRID, pending_matches, utc_now
 from scraper_precheck import load_context
 
@@ -150,7 +153,7 @@ def guardar_intentos(intentos: dict, resueltos: set[str] | None = None):
         ]
         try:
             for i in range(0, len(rows), 100):
-                sb.table("scraper_retries").upsert(rows[i:i + 100], on_conflict="match_key").execute()
+                sb.table("scraper_retries").upsert(rows[i:i + 100], on_conflict="match_key", returning="minimal").execute()
             keys = sorted(eliminados)
             for i in range(0, len(keys), 50):
                 sb.table("scraper_retries").delete().in_("match_key", keys[i:i + 50]).execute()
@@ -397,61 +400,6 @@ async def seleccionar_dropdown(page, selector: str, ddl_name: str, value: str, m
                 logger.error(f"  Error crítico tras {max_retries} intentos: {e}")
     
     return False
-
-
-async def extraer_partidos_pagina(page) -> list[dict]:
-    return await page.evaluate("""
-        () => {
-            const resultados = [];
-            const cal = document.getElementById('calendario');
-            if (!cal) return resultados;
-
-            cal.querySelectorAll('header.nombre_tabla').forEach(header => {
-                const h5 = header.querySelector('h5');
-                if (!h5) return;
-                const jornada = h5.textContent.trim().replace(/\\s+/g, ' ');
-
-                let tc = header.nextElementSibling;
-                while (tc && !tc.classList.contains('table-responsive')) tc = tc.nextElementSibling;
-                if (!tc) return;
-
-                const tabla = tc.querySelector('table');
-                if (!tabla) return;
-
-                tabla.querySelectorAll('tbody tr').forEach(fila => {
-                    const c = fila.querySelectorAll('td');
-                    if (c.length < 6) return;
-
-                    const local = c[0].textContent.trim();
-                    const ptL = c[1].textContent.trim();
-                    const ptV = c[2].textContent.trim();
-                    const visitante = c[3].textContent.trim();
-                    if (!local || !visitante) return;
-
-                    const strong = c[4].querySelector('strong');
-                    let fecha = '', hora = '';
-                    if (strong) {
-                        const parts = strong.innerHTML.split(/<br\\s*\\/?>/);
-                        fecha = (parts[0] || '').replace(/"/g, '').trim();
-                        if (parts[1]) hora = parts[1].replace(/"/g, '').trim();
-                    }
-
-                    const pabellon = c[5] ? c[5].textContent.trim() : '';
-                    const ml = ptL && !isNaN(parseInt(ptL)) ? parseInt(ptL) : null;
-                    const mv = ptV && !isNaN(parseInt(ptV)) ? parseInt(ptV) : null;
-
-                    resultados.push({
-                        local, visitante,
-                        marcador_local: ml, marcador_visitante: mv,
-                        fecha, hora, pabellon,
-                        es_resultado: ml !== null && mv !== null,
-                        jornada,
-                    });
-                });
-            });
-            return resultados;
-        }
-    """)
 
 
 # ─── Match dropdown to folder ───────────────────────────────────────────────
@@ -810,7 +758,7 @@ def actualizar_supabase_resultados(partidos_web: list[dict], group_id: str = Non
         try:
             for i in range(0, len(updates), 100):
                 batch = updates[i:i + 100]
-                sb.table("matches").upsert(batch, on_conflict="match_key").execute()
+                sb.table("matches").upsert(batch, on_conflict="match_key", returning="minimal").execute()
                 actualizados.update(row["match_key"] for row in batch)
             logger.info(f"  🗄️  Supabase: {len(updates)} resultado(s) actualizados")
         except Exception as e:

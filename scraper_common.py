@@ -115,3 +115,65 @@ def parse_fecha_hora(fecha: str, hora: str = "") -> datetime:
         return dt.replace(hour=12, minute=0)
     except Exception:
         return datetime(2000, 1, 1)
+
+
+async def extraer_partidos_pagina(page) -> list[dict]:
+    """Extrae todos los partidos del calendario visible."""
+    return await page.evaluate("""
+        () => {
+            const resultados = [];
+
+            const calendarioTab = document.getElementById('calendario');
+            if (!calendarioTab) throw new Error('La FAB no devolvió el calendario del grupo');
+
+            const headers = calendarioTab.querySelectorAll('header.nombre_tabla');
+
+            headers.forEach(header => {
+                const h5 = header.querySelector('h5');
+                if (!h5) throw new Error('Jornada sin cabecera en el calendario FAB');
+                const jornadaText = h5.textContent.trim().replace(/\\s+/g, ' ');
+
+                let tc = header.nextElementSibling;
+                while (tc && !tc.matches('.table-responsive, header.nombre_tabla')) tc = tc.nextElementSibling;
+
+                const tabla = tc?.matches('.table-responsive') && tc.querySelector('table');
+                if (!tabla) throw new Error('Jornada sin tabla en el calendario FAB');
+
+                tabla.querySelectorAll('tbody tr').forEach(fila => {
+                    const c = fila.querySelectorAll('td');
+                    if (c.length < 6) throw new Error('Fila incompleta en el calendario FAB');
+
+                    const local = c[0].textContent.trim();
+                    const ptL = c[1].textContent.trim();
+                    const ptV = c[2].textContent.trim();
+                    const visitante = c[3].textContent.trim();
+
+                    if (!local || !visitante) throw new Error('Partido sin equipos en el calendario FAB');
+
+                    const strong = c[4].querySelector('strong');
+                    let fecha = '', hora = '';
+                    if (strong) {
+                        const parts = strong.innerHTML.split(/<br\\s*\\/?>/);
+                        fecha = (parts[0] || '').replace(/"/g, '').trim();
+                        if (parts[1]) hora = parts[1].replace(/"/g, '').trim();
+                    }
+
+                    const pabellon = c[5] ? c[5].textContent.trim() : '';
+                    const ml = ptL && !isNaN(parseInt(ptL)) ? parseInt(ptL) : null;
+                    const mv = ptV && !isNaN(parseInt(ptV)) ? parseInt(ptV) : null;
+
+                    if ((ml === null) !== (mv === null)) throw new Error('Marcador incompleto en el calendario FAB');
+
+                    resultados.push({
+                        local, visitante,
+                        marcador_local: ml, marcador_visitante: mv,
+                        fecha, hora, pabellon,
+                        es_resultado: ml !== null && mv !== null,
+                        jornada: jornadaText,
+                    });
+                });
+            });
+
+            return resultados;
+        }
+    """)

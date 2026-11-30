@@ -72,7 +72,7 @@ jobs:
           echo "### Resultados" >> "$GITHUB_STEP_SUMMARY"
           echo "**Hora España:** $(date '+%d/%m/%Y %H:%M')" >> "$GITHUB_STEP_SUMMARY"
           echo "**Estado:** ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Partidos pendientes:** ${{ steps.check.outputs.num || '0' }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Partidos pendientes:** ${{ steps.check.outputs.num || 'sin comprobar' }}" >> "$GITHUB_STEP_SUMMARY"
           if [ -f resultados.log ]; then
             RESULT_COUNT=$(sed -n 's/^RESULT_COUNT=\([0-9][0-9]*\)$/\1/p' resultados.log | tail -n 1)
             echo "**Resultados nuevos:** ${RESULT_COUNT:-no disponible}" >> "$GITHUB_STEP_SUMMARY"

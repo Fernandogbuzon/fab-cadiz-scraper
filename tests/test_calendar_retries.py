@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import scraper_competicion as calendar
 from scraper_common import seasonal_match_key
@@ -213,6 +213,27 @@ class CalendarRetryTests(unittest.TestCase):
         self.assertFalse(self.save(database, [match], unchanged=True))
         self.assertEqual(database.events, [])
 
+    def test_partial_score_or_calendar_containing_only_byes_cannot_replace_saved_group(self):
+        valid = self.make_match()
+        broken = {**self.make_match("CB Puerto"), "marcador_local": 42}
+        for incoming in ([valid, broken], [self.make_match("DESCANSA")], []):
+            with self.subTest(incoming=incoming):
+                database = CalendarDatabase([self.previous(valid, state="finalizado")])
+                with self.assertRaisesRegex(RuntimeError, "incompleto"):
+                    self.save(database, incoming)
+                self.assertEqual(database.events, [])
+                self.assertEqual(database.queries, [])
+
+    def test_missing_score_cannot_overwrite_a_known_final_result_or_its_standings(self):
+        partido = self.make_match()
+        db = CalendarDatabase([self.previous(partido, state="finalizado")])
+        with self.assertRaisesRegex(RuntimeError, "marcador publicado"):
+            self.save(db, [partido, self.make_match("CB Nuevo")], standings={"clasificacion": [{"equipo": "ADESA 80"}]})
+        self.assertEqual(db.events, [])
+        corregido = {**partido, "es_resultado": True, "marcador_local": 74, "marcador_visitante": 67}
+        self.assertTrue(self.save(db, [corregido]))
+        self.assertEqual(db.written[0]["marcador_local"], 74)
+
     def test_hash_comparison_is_read_only_and_scoped_to_the_group(self):
         database = CalendarDatabase([])
         database.stored_hash = "previous-hash"
@@ -252,6 +273,58 @@ class CalendarRetryTests(unittest.TestCase):
 
 
 class CalendarFailureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_one_incomplete_group_preserves_its_data_and_allows_the_next_group(self):
+        page = MagicMock()
+        page.url = "https://example.test/competition"
+        page.goto = AsyncMock()
+        page.locator.return_value.count = AsyncMock(return_value=0)
+        def opciones(*nombres):
+            return [{"text": nombre, "value": nombre} for nombre in nombres]
+        errores = []
+        with (
+            patch.object(calendar, "esperar_pagina", AsyncMock(return_value=True)),
+            patch.object(calendar, "esperar_dropdown_con_opciones", AsyncMock()),
+            patch.object(calendar, "pausa", AsyncMock()),
+            patch.object(calendar, "obtener_nombre_competicion", AsyncMock(return_value="Copa")),
+            patch.object(calendar, "seleccionar_dropdown", AsyncMock(return_value=True)),
+            patch.object(calendar, "obtener_opciones", AsyncMock(side_effect=[
+                opciones("Junior"), opciones("Regular"), opciones("A", "B"),
+            ])),
+            patch.object(calendar, "extraer_partidos_pagina", AsyncMock(side_effect=[
+                RuntimeError("Jornada sin tabla"), [{
+                    "local": "CB Cádiz", "visitante": "CB Puerto", "fecha": "29/11/2026", "hora": "18:00",
+                    "marcador_local": 72, "marcador_visitante": 69, "es_resultado": True,
+                    "pabellon": "Municipal", "jornada": "Jornada 3",
+                }],
+            ])),
+            patch.object(calendar, "calcular_clasificacion", return_value={}),
+            patch.object(calendar, "guardar_supabase", return_value=True) as guardar,
+        ):
+            total = await calendar.scrape_una_competicion(page, page.url, errores_grupo=errores)
+        self.assertEqual(total, (1, "Copa", 1, 0))
+        self.assertEqual([e["grupo"] for e in errores], ["A"])
+        self.assertIn("Jornada sin tabla", errores[0]["error"])
+        guardar.assert_called_once()
+        self.assertEqual(guardar.call_args.args[3], "B")
+
+    async def test_quota_failure_in_direct_calendar_run_never_opens_chromium(self):
+        sb = MagicMock()
+        sb.table.return_value.insert.return_value.execute.side_effect = RuntimeError("exceed_egress_quota")
+        with patch.object(calendar, "get_supabase", return_value=sb), \
+             patch.object(calendar, "crear_browser", new_callable=AsyncMock) as browser:
+            with self.assertRaisesRegex(RuntimeError, "cuota de transferencia"):
+                await calendar.scrape_todas()
+        browser.assert_not_awaited()
+
+    async def test_browser_start_failure_finishes_the_admin_run(self):
+        with patch.object(calendar, "_run_comenzar", return_value="run-id"), \
+             patch.object(calendar, "_run_finalizar") as finalize, \
+             patch.object(calendar, "crear_browser", new=AsyncMock(side_effect=RuntimeError("Chromium no disponible"))):
+            with self.assertRaisesRegex(RuntimeError, "Chromium"):
+                await calendar.scrape_todas()
+        self.assertEqual(finalize.call_args.args[:2], ("run-id", "failed"))
+        self.assertEqual(finalize.call_args.kwargs["errors"], [{"error": "Chromium no disponible"}])
+
     async def test_partial_failure_is_visible_while_other_competitions_finish(self):
         urls = [f"https://example.test/competition-{index}" for index in range(3)]
         page = SimpleNamespace(goto=AsyncMock())
@@ -296,6 +369,8 @@ class CalendarFailureTests(unittest.IsolatedAsyncioTestCase):
              patch.object(calendar, "obtener_opciones", new=AsyncMock(return_value=[{"value": "", "text": "Seleccionar"}])):
             with self.assertRaisesRegex(RuntimeError, "no tiene categorías"):
                 await calendar.scrape_una_competicion(page, page.url)
+            self.assertEqual(await calendar.scrape_una_competicion(page, page.url, solo_grupos_club=True),
+                             (0, "Copa", 0, 0))
 
 
 if __name__ == "__main__":

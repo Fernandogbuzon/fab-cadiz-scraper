@@ -42,10 +42,12 @@ from typing import Optional
 from urllib.parse import unquote, urljoin, urlsplit
 
 from dotenv import load_dotenv
+from scraper_precheck import CentralRestringida
 from scraper_common import (
     build_stable_match_key,
     competition_storage_slug,
     es_equipo_del_club,
+    extraer_partidos_pagina,
     seasonal_match_key,
     fecha_iso,
     slugify as _shared_slugify,
@@ -331,73 +333,20 @@ async def seleccionar_dropdown(page, selector: str, ddl_name: str, value: str, m
 
 # ─── Extracción de partidos ──────────────────────────────────────────────────
 
+class CalendarioIncompleto(RuntimeError):
+    """La lectura del grupo no permite reemplazar la copia confirmada."""
+
+
 async def extraer_partidos(page, categoria: str, fase: str, grupo: str, competicion_nombre: str = "") -> list[dict]:
-    """Extrae todos los partidos del calendario visible."""
-    return await page.evaluate("""
-        (params) => {
-            const { categoria, fase, grupo, competicion } = params;
-            const resultados = [];
-
-            const calendarioTab = document.getElementById('calendario');
-            if (!calendarioTab) return resultados;
-
-            const headers = calendarioTab.querySelectorAll('header.nombre_tabla');
-
-            headers.forEach(header => {
-                const h5 = header.querySelector('h5');
-                if (!h5) return;
-                const jornadaText = h5.textContent.trim().replace(/\\s+/g, ' ');
-
-                let tc = header.nextElementSibling;
-                while (tc && !tc.classList.contains('table-responsive')) tc = tc.nextElementSibling;
-                if (!tc) return;
-
-                const tabla = tc.querySelector('table');
-                if (!tabla) return;
-
-                tabla.querySelectorAll('tbody tr').forEach(fila => {
-                    const c = fila.querySelectorAll('td');
-                    if (c.length < 6) return;
-
-                    const local = c[0].textContent.trim();
-                    const ptL = c[1].textContent.trim();
-                    const ptV = c[2].textContent.trim();
-                    const visitante = c[3].textContent.trim();
-
-                    if (!local || !visitante) return;
-
-                    const strong = c[4].querySelector('strong');
-                    let fecha = '', hora = '';
-                    if (strong) {
-                        const parts = strong.innerHTML.split(/<br\\s*\\/?>/);
-                        fecha = (parts[0] || '').replace(/"/g, '').trim();
-                        if (parts[1]) hora = parts[1].replace(/"/g, '').trim();
-                    }
-
-                    const pabellon = c[5] ? c[5].textContent.trim() : '';
-                    const ml = ptL && !isNaN(parseInt(ptL)) ? parseInt(ptL) : null;
-                    const mv = ptV && !isNaN(parseInt(ptV)) ? parseInt(ptV) : null;
-
-                    resultados.push({
-                        local, visitante,
-                        marcador_local: ml, marcador_visitante: mv,
-                        fecha, hora, pabellon,
-                        es_resultado: ml !== null && mv !== null,
-                        jornada: jornadaText,
-                        categoria_completa: `${categoria} - ${fase} - ${grupo}`,
-                        fase, grupo, competicion
-                    });
-                });
-            });
-
-            return resultados;
-        }
-    """, {
-        "categoria": categoria,
-        "fase": fase,
-        "grupo": grupo,
-        "competicion": competicion_nombre,
-    })
+    try:
+        partidos = await extraer_partidos_pagina(page)
+    except Exception as error:
+        raise CalendarioIncompleto(f"Calendario ilegible para {categoria} / {grupo}: {error}") from error
+    for partido in partidos:
+        partido.update(
+            categoria_completa=f"{categoria} - {fase} - {grupo}", fase=fase, grupo=grupo, competicion=competicion_nombre
+        )
+    return partidos
 
 
 # ─── Agrupación y clasificación ──────────────────────────────────────────────
@@ -670,6 +619,8 @@ def _run_comenzar(run_type: str = "full") -> Optional[str]:
         }).execute()
         return res.data[0]["id"] if res.data else None
     except Exception as e:
+        if "exceed_egress_quota" in str(e):
+            raise CentralRestringida("Supabase CENTRAL: cuota de transferencia agotada.") from None
         logger.warning(f"  ⚠️ No se pudo registrar scraper_run: {e}")
         return None
 
@@ -788,7 +739,7 @@ def _upsert_matches_batch(sb, rows: list[dict]) -> bool:
 
     try:
         for i in range(0, len(rows_to_write), 100):
-            sb.table("matches").upsert(rows_to_write[i:i+100], on_conflict="match_key").execute()
+            sb.table("matches").upsert(rows_to_write[i:i+100], on_conflict="match_key", returning="minimal").execute()
         if use_normalized:
             _supports_normalized_match_fields = True
         return True
@@ -798,7 +749,7 @@ def _upsert_matches_batch(sb, rows: list[dict]) -> bool:
             _supports_normalized_match_fields = False
             legacy_rows = _strip_normalized_match_fields(rows)
             for i in range(0, len(legacy_rows), 100):
-                sb.table("matches").upsert(legacy_rows[i:i+100], on_conflict="match_key").execute()
+                sb.table("matches").upsert(legacy_rows[i:i+100], on_conflict="match_key", returning="minimal").execute()
             return True
         raise
 
@@ -812,6 +763,10 @@ def guardar_supabase(
     Guarda partidos y clasificaciones en Supabase.
     Retorna True si hubo cambios (datos escritos), False si el grupo no cambió (hash idéntico).
     """
+    jugables = [p for p in partidos if "DESCANSA" not in p["local"].upper() and "DESCANSA" not in p["visitante"].upper()]
+    marcador_parcial = any((p.get("marcador_local") is None) != (p.get("marcador_visitante") is None) for p in jugables)
+    if not jugables or marcador_parcial:
+        raise CalendarioIncompleto(f"Calendario incompleto para {cat} / {grupo}. Se conserva el grupo guardado.")
     sb = get_supabase()
     if not sb:
         raise RuntimeError("Supabase no disponible para guardar el calendario")
@@ -852,11 +807,9 @@ def guardar_supabase(
 
     # 4. Partidos – upsert por match_key (dedup por match_key para evitar error 21000)
     matches_dict = {}
-    for p in partidos:
+    for p in jugables:
         loc = p.get("local", "").strip()
         vis = p.get("visitante", "").strip()
-        if "DESCANSA" in loc or "DESCANSA" in vis:
-            continue
 
         # match_key: fecha + equipos ordenados + categoría (dedup)
         match_key = seasonal_match_key(SEASON, comp_carpeta, p.get("fecha", ""), loc, vis, cat)
@@ -896,6 +849,10 @@ def guardar_supabase(
             "estado": estado,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
+
+    for key, match in matches_dict.items():
+        if previous.get(key, {}).get("estado") == "finalizado" and not match["es_resultado"]:
+            raise CalendarioIncompleto(f"La FAB omitió un marcador publicado de {cat} / {grupo}. Se conserva el grupo guardado.")
 
     # ── Detectar series ya cerradas en fases playoff para eliminar ghost games ──
     # Se consulta el formato de serie en team_config.json (playoff_formats).
@@ -1017,7 +974,7 @@ def guardar_supabase(
             # Upsert in-place sobre UNIQUE(group_id, equipo): elimina la ventana vacía del
             # patrón delete+insert (un fallo entre ambos dejaba el grupo SIN clasificación,
             # visible para adesa80-web). Luego borra equipos que ya no están en la tabla.
-            sb.table("standings").upsert(standings_rows, on_conflict="group_id,equipo").execute()
+            sb.table("standings").upsert(standings_rows, on_conflict="group_id,equipo", returning="minimal").execute()
             equipos_actuales = [r["equipo"] for r in standings_rows]
             if equipos_actuales:
                 sb.table("standings").delete().eq("group_id", group_id).not_.in_(
@@ -1092,13 +1049,14 @@ def registrar_aliases_club(nombres: set[str], registrados: set[str]):
     club = sb.table("clubs").select("id").eq("slug", TEAM_SLUG).eq("active", True).single().execute()
     filas = [{"club_id": club.data["id"], "team_name": nombre} for nombre in nuevos]
     sb.table("club_team_aliases").upsert(
-        filas, on_conflict="club_id,team_name", ignore_duplicates=True, default_to_null=False
+        filas, on_conflict="club_id,team_name", ignore_duplicates=True, default_to_null=False, returning="minimal"
     ).execute()
     registrados.update(nuevos)
 
 
 async def scrape_una_competicion(
-    page, url: str, filtro_cat: Optional[str] = None, solo_grupos_club: bool = False
+    page, url: str, filtro_cat: Optional[str] = None, solo_grupos_club: bool = False,
+    errores_grupo: Optional[list] = None,
 ) -> tuple[int, str, int, int]:
     """Scrapea una competición completa.
     Devuelve (total_partidos, comp_carpeta, grupos_escritos, grupos_saltados)."""
@@ -1136,11 +1094,15 @@ async def scrape_una_competicion(
         logger.info(f"   - {c['text']}")
 
     if not categorias:
+        if solo_grupos_club:
+            logger.info("Competición descubierta pendiente de categorías publicadas.")
+            return 0, comp_carpeta, 0, 0
         raise RuntimeError(f"La competición no tiene categorías disponibles: {url}")
 
     total_partidos = 0
     grupos_scrapeados = 0
     grupos_saltados = 0
+    grupos_incompletos = 0
     aliases_registrados: set[str] = set()
 
     for cat_idx, cat in enumerate(categorias):
@@ -1208,34 +1170,30 @@ async def scrape_una_competicion(
                 except Exception:
                     pass
 
-                # Extraer partidos
-                partidos = await extraer_partidos(
-                    page, cat_nombre, fase_nombre, grupo_nombre, comp_nombre
-                )
-                if not partidos:
-                    logger.warning(f"      ⚠️ Sin partidos")
+                try:
+                    partidos = await extraer_partidos(page, cat_nombre, fase_nombre, grupo_nombre, comp_nombre)
+                    if not partidos:
+                        logger.info("      Sin partidos publicados")
+                        continue
+                    nombres_club = nombres_club_del_grupo(partidos, solo_temporada=solo_grupos_club)
+                    if solo_grupos_club and not nombres_club:
+                        continue
+                    registrar_aliases_club(nombres_club, aliases_registrados)
+                    logger.info(f"      👥 {len(agrupar_por_equipo(partidos))} equipos")
+                    clasif = calcular_clasificacion(partidos, cat_nombre, fase_nombre, grupo_nombre, comp_nombre)
+                    hubo_cambios = guardar_supabase(
+                        partidos, clasif, cat_nombre, grupo_nombre, fase_nombre,
+                        comp_nombre, comp_carpeta, url
+                    )
+                except CalendarioIncompleto as error:
+                    if errores_grupo is None:
+                        raise
+                    grupos_incompletos += 1
+                    errores_grupo.append({"url": url, "grupo": grupo_nombre, "error": str(error)})
+                    logger.error(f"      {error}")
                     continue
-
-                nombres_club = nombres_club_del_grupo(partidos, solo_temporada=solo_grupos_club)
-                if solo_grupos_club and not nombres_club:
-                    continue
-                registrar_aliases_club(nombres_club, aliases_registrados)
-
-                logger.info(f"      📊 {len(partidos)} partidos")
                 total_partidos += len(partidos)
-
-                # Agrupar + clasificar + guardar en Supabase
-                por_equipo = agrupar_por_equipo(partidos)
-                logger.info(f"      👥 {len(por_equipo)} equipos")
-
-                clasif = calcular_clasificacion(
-                    partidos, cat_nombre, fase_nombre, grupo_nombre, comp_nombre
-                )
-                hubo_cambios = guardar_supabase(
-                    partidos, clasif,
-                    cat_nombre, grupo_nombre, fase_nombre,
-                    comp_nombre, comp_carpeta, url
-                )
+                logger.info(f"      📊 {len(partidos)} partidos")
                 if hubo_cambios:
                     grupos_scrapeados += 1
                 else:
@@ -1245,8 +1203,10 @@ async def scrape_una_competicion(
             await pausa(0.4, 0.9)
         await pausa(0.8, 1.8)
 
+    if not solo_grupos_club and not filtro_cat and not total_partidos and not grupos_incompletos:
+        raise RuntimeError(f"La FAB no devolvió partidos para la competición configurada {comp_nombre}.")
     logger.info(f"\n  ✅ {comp_nombre}: {total_partidos} partidos "
-                f"({grupos_scrapeados} grupos escritos, {grupos_saltados} sin cambios)")
+                f"({grupos_scrapeados} grupos escritos, {grupos_saltados} sin cambios, {grupos_incompletos} incompletos)")
     return total_partidos, comp_carpeta, grupos_scrapeados, grupos_saltados
 
 
@@ -1267,7 +1227,7 @@ async def scrape_todas(
     logger.info("=" * 60)
 
     run_id = _run_comenzar(run_type="full")
-    pw, browser, context, page = await crear_browser(headless=headless)
+    pw = browser = None
 
     gran_total_partidos = 0
     total_groups_scraped = 0
@@ -1276,20 +1236,19 @@ async def scrape_todas(
     run_errors: list = []
     run_status = "completed"
 
-    # Reconciliar IDs con los vigentes antes de gastar 60 s por URL muerta.
-    slugs_configurados = {_comp_id_y_slug(url)[1] for url in urls_base}
-    urls_base = await resolver_urls_actuales(page, urls_base)
-
-    urls_filtradas = []
-    for url in urls_base:
-        if filtro_comp:
-            slug_decoded = unquote(url.rstrip("/").split("/")[-1]).lower()
-            filtro_norm = filtro_comp.lower().replace(" ", "-")
-            if filtro_norm not in slug_decoded:
-                continue
-        urls_filtradas.append(url)
-
     try:
+        pw, browser, context, page = await crear_browser(headless=headless)
+        slugs_configurados = {_comp_id_y_slug(url)[1] for url in urls_base}
+        urls_base = await resolver_urls_actuales(page, urls_base)
+        urls_filtradas = []
+        for url in urls_base:
+            if filtro_comp:
+                slug_decoded = unquote(url.rstrip("/").split("/")[-1]).lower()
+                filtro_norm = filtro_comp.lower().replace(" ", "-")
+                if filtro_norm not in slug_decoded:
+                    continue
+            urls_filtradas.append(url)
+
         if parallel and len(urls_filtradas) > 1:
             # ── Modo paralelo: una pestaña por competición ──────────────────
             logger.info(f"⚡ Modo paralelo: {len(urls_filtradas)} competiciones en paralelo")
@@ -1301,7 +1260,8 @@ async def scrape_todas(
                     await asyncio.sleep(delay)
                 try:
                     tp, comp_carpeta, gs, gsk = await scrape_una_competicion(
-                        p, url, filtro_cat, solo_grupos_club=_comp_id_y_slug(url)[1] not in slugs_configurados
+                        p, url, filtro_cat, solo_grupos_club=_comp_id_y_slug(url)[1] not in slugs_configurados,
+                        errores_grupo=run_errors,
                     )
                     return (url, tp, "✅", comp_carpeta, gs, gsk, None)
                 except Exception as exc:
@@ -1329,7 +1289,8 @@ async def scrape_todas(
 
                 try:
                     tp, comp_carpeta, gs, gsk = await scrape_una_competicion(
-                        page, url, filtro_cat, solo_grupos_club=_comp_id_y_slug(url)[1] not in slugs_configurados
+                        page, url, filtro_cat, solo_grupos_club=_comp_id_y_slug(url)[1] not in slugs_configurados,
+                        errores_grupo=run_errors,
                     )
                     gran_total_partidos += tp
                     total_groups_scraped += gs
@@ -1371,8 +1332,6 @@ async def scrape_todas(
         run_status = "failed"
         raise
     finally:
-        await browser.close()
-        await pw.stop()
         _run_finalizar(
             run_id, run_status,
             comps=len(resultados),
@@ -1381,9 +1340,15 @@ async def scrape_todas(
             matches_upserted=gran_total_partidos,
             errors=run_errors,
         )
+        try:
+            if browser is not None:
+                await browser.close()
+        finally:
+            if pw is not None:
+                await pw.stop()
 
     if run_errors:
-        logger.error(f"❌ {len(run_errors)} competición(es) con errores; revisa el registro de ejecución.")
+        logger.error(f"❌ {len(run_errors)} incidencia(s); revisa el registro de ejecución.")
     return bool(run_errors)
 
 

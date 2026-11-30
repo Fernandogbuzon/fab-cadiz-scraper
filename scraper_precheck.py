@@ -6,10 +6,12 @@ No credentials are written to the snapshot or logs.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from datetime import timedelta
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -24,25 +26,48 @@ MATCH_SELECT = (
 )
 
 
-def rest_rows(table: str, params: dict[str, str]) -> list[dict]:
-    """Read every page with a stable ordering, rather than silently stopping at 1000."""
+class CentralRestringida(RuntimeError):
+    """El proveedor ha denegado el servicio al proyecto CENTRAL."""
+
+
+def read_page(table: str, params: dict[str, str], *, count: bool = False) -> tuple[list[dict], str]:
     base = (os.environ.get("CENTRAL_SUPABASE_URL") or os.environ.get("SUPABASE_URL") or "").strip()
     key = (os.environ.get("CENTRAL_SUPABASE_SERVICE_KEY") or os.environ.get("SUPABASE_SERVICE_KEY") or "").strip()
     if not base or not key:
         raise RuntimeError("Supabase no configurado para detectar resultados")
-    rows = []
-    offset = 0
-    while True:
-        query = urlencode({**params, "order": "match_key.asc", "limit": str(PAGE_SIZE), "offset": str(offset)})
-        request = Request(
-            f"{base.rstrip('/')}/rest/v1/{table}?{query}",
-            headers={"apikey": key, "Authorization": f"Bearer {key}", "Prefer": "count=exact"},
-        )
+    headers = {"apikey": key, "Authorization": f"Bearer {key}"}
+    if count:
+        headers["Prefer"] = "count=exact"
+    request = Request(f"{base.rstrip('/')}/rest/v1/{table}?{urlencode(params)}", headers=headers)
+    try:
         with urlopen(request, timeout=20) as response:
             page = json.load(response)
             content_range = response.headers.get("Content-Range", "")
-        if not isinstance(page, list):
-            raise RuntimeError(f"Respuesta inesperada al consultar {table}")
+    except HTTPError as error:
+        if error.code != 402:
+            raise
+        with error:
+            cuota = b"exceed_egress_quota" in error.read(4096)
+        detalle = "cuota de transferencia agotada" if cuota else "servicio restringido"
+        raise CentralRestringida(f"Supabase CENTRAL: {detalle} (HTTP 402).") from None
+    if not isinstance(page, list):
+        raise RuntimeError(f"Respuesta inesperada al consultar {table}")
+    return page, content_range
+
+
+def comprobar_central() -> None:
+    """Prueba la misma Data API del scraper sin descargar ni contar partidos."""
+    read_page("matches", {"select": "match_key", "limit": "0"})
+
+
+def rest_rows(table: str, params: dict[str, str]) -> list[dict]:
+    """Read every page with a stable ordering, rather than silently stopping at 1000."""
+    rows = []
+    offset = 0
+    while True:
+        page, content_range = read_page(table, {
+            **params, "order": "match_key.asc", "limit": str(PAGE_SIZE), "offset": str(offset),
+        }, count=True)
         rows.extend(page)
         offset += len(page)
         total = content_range.rsplit("/", 1)[-1]
@@ -114,4 +139,12 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Comprobar la base federativa y detectar resultados pendientes.")
+    parser.add_argument("--comprobar-central", action="store_true", help="Comprobar sólo el acceso a CENTRAL.")
+    try:
+        if parser.parse_args().comprobar_central:
+            comprobar_central()
+        else:
+            main()
+    except CentralRestringida as error:
+        raise SystemExit(str(error))

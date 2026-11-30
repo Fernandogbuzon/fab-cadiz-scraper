@@ -85,6 +85,18 @@ recogiendo resultados tardíos. Cambiar la hora publicada reinicia los reintento
   La versión nueva de la huella fuerza una primera sincronización para reparar posibles
   escrituras incompletas de la versión anterior.
 
+El calendario comprueba CENTRAL antes de instalar Chromium o consultar la FAB.
+Un HTTP 402 identifica una restricción de Supabase. Si la causa es
+`exceed_egress_quota`, el registro de Actions indica que se ha agotado la
+transferencia y la siguiente ejecución programada vuelve a comprobar el acceso.
+Las escrituras masivas de partidos, clasificaciones y reintentos solicitan
+respuesta mínima. Las jornadas con estructura incompleta o con un marcador
+publicado que vuelve en blanco conservan el grupo guardado. El registro recoge
+la incidencia y la pasada continúa con los demás grupos. Los marcadores
+corregidos con ambos tanteos se actualizan. Un torneo provincial descubierto sin categorías
+queda para la siguiente pasada. Una competición configurada sin calendario se
+registra como incidencia.
+
 La frecuencia de comprobaciones ligeras aumenta para reducir la espera de resultados;
 el ahorro se concentra en las pasadas completas, navegadores y consultas duplicadas.
 El tiempo total depende de los partidos y de cuándo publique la federación el marcador.
