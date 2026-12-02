@@ -79,14 +79,19 @@ recupera marcadores que la FAB publica tarde. Requiere el secreto dedicado
 `FAB_MARCADORES_TOKEN` para leer candidatos y entregar marcadores en
 `https://adesa80.com/api/jobs/marcadores-fab`. Sólo prepara Chromium si hay candidatos.
 
-Cada pasada lee hasta 12 grupos y rota el primero. Comprueba únicamente los
-calendarios públicos de las competiciones incluidas en `team_config.json`.
-Deben coincidir categoría, fase, grupo, fecha y ambos equipos en el mismo orden,
-además de la jornada cuando consta en los dos sitios. Una fila ambigua o un
-marcador parcial quedan para revisión. Un 0–0 requiere una declaración explícita
-de finalización en esa misma fila. Con acceso restringido por la FAB, la pasada
-se detiene y el registro de GitHub indica la causa. Cada resultado confirmado se
-entrega por separado para que una corrección concurrente afecte sólo a ese partido.
+La [ficha oficial de ADESA 80](https://www.andaluzabaloncesto.org/cadiz/resultados-club-196/adesa-80)
+reúne los calendarios del club en una sola página. Si un partido sigue sin
+marcador confirmado o la ficha sufre un fallo técnico, se consulta el calendario
+individual de su grupo. Cada pasada abre como máximo 12 grupos individuales y
+rota el primero. Sólo admite las competiciones incluidas en `team_config.json`.
+
+Para guardar un marcador deben coincidir categoría, fase, grupo, fecha y ambos
+equipos en el mismo orden, además de la jornada cuando consta en los dos sitios.
+Una fila ambigua o un marcador parcial quedan para revisión. Un 0–0 requiere una
+declaración explícita de finalización en esa misma fila. Si la FAB restringe el
+acceso, la pasada se detiene y el registro de GitHub indica la causa. Cada
+resultado confirmado se entrega por separado para que una corrección concurrente
+afecte sólo a ese partido.
 
 ## Coste y fiabilidad
 

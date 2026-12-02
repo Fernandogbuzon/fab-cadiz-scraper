@@ -1,5 +1,6 @@
 import os
 import unittest
+from urllib.error import HTTPError
 from urllib.parse import parse_qs
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -17,9 +18,91 @@ FILA = {
     "fecha": "29/11/2026", "local": "ADESA 80", "visitante": "UBJerez BLANCO",
     "marcador_local": 58, "marcador_visitante": 29, "es_resultado": True,
 }
+FICHA = "https://www.andaluzabaloncesto.org/cadiz/resultados-club-196/adesa-80"
+HTML_FICHA = """
+<article class="row tarjetas_equipos"><header><h5>ADESA 80</h5></header></article>
+<div id="calendarios">
+  <header id="pestana_competicion_calendario_2741"><h4>Comp. Copa Andalucía B <span></span></h4></header>
+  <div><div id="capa_competicion_calendario_2741">
+    <header id="pestana_calendario_45357"><h4>Minibasket Masculino - REGULAR - GRUPO B</h4></header>
+    <div id="capa_calendario_45357">
+      <header class="nombre_tabla"><h4>CALENDARIO</h4></header>
+      <header class="nombre_tabla"><h5><strong>Jornada 5 - 29/11/2026</strong></h5></header>
+      <table><tbody><tr class="fila_color_tabla">
+        <td>ADESA 80</td><td class="puntos_locales ganador">56</td><td class="puntos_visitantes">54</td>
+        <td>UBJerez BLANCO</td><td><strong>29/11/2026<br>10:30</strong></td><td>Local</td>
+      </tr></tbody></table>
+    </div>
+  </div></div>
+</div>"""
 
 
 class Recuperacion(unittest.IsolatedAsyncioTestCase):
+    async def con_ficha(self, partidos, documento=HTML_FICHA, filas=(), guardar=None):
+        fuente = AsyncMock(side_effect=filas)
+        guardar = guardar or Mock(return_value={"guardados": 1})
+        with patch.object(club, "leer_ficha_club", return_value=club.extraer_ficha_club(documento, "ADESA 80")) as ficha:
+            errores = await club.recuperar(partidos, {**CONFIG, "club_results_url": FICHA}, fuente, guardar, turno=0)
+            ficha.assert_called_once_with(FICHA, "ADESA 80")
+        return errores, fuente, guardar
+
+    async def test_la_ficha_resuelve_sin_navegador_y_el_calendario_solo_busca_ausentes(self):
+        errores, fuente, guardar = await self.con_ficha([PARTIDO])
+        self.assertFalse(errores)
+        fuente.assert_not_awaited()
+        entrega = guardar.call_args.args[0]["resultados"][0]
+        self.assertEqual((entrega["fuente"], entrega["marcador_local"], entrega["marcador_visitante"]), (FICHA, 56, 54))
+        otro = {**PARTIDO, "id": "p2", "visitante": "Otro"}
+        errores, fuente, guardar = await self.con_ficha([PARTIDO, otro], filas=[[FILA, {**FILA, "visitante": "Otro"}]])
+        self.assertFalse(errores)
+        fuente.assert_awaited_once()
+        self.assertEqual([llamada.args[0]["resultados"][0]["fuente"] for llamada in guardar.call_args_list], [FICHA, URL])
+
+    async def test_exige_el_contexto_federativo_y_descarta_marcadores_inseguros(self):
+        for anterior, nuevo in (("2741", "2740"), ("Andalucía B", "Andalucía A"), ("GRUPO B", "GRUPO A"),
+                                ("REGULAR", "FINAL"), ("Minibasket Masculino", "Infantil Masculino")):
+            with self.subTest(nuevo=nuevo):
+                _, fuente, guardar = await self.con_ficha([PARTIDO], HTML_FICHA.replace(anterior, nuevo), filas=[[]])
+                fuente.assert_awaited_once()
+                guardar.assert_not_called()
+        for html in (HTML_FICHA.replace(">54<", "><"), HTML_FICHA.replace(">56<", ">0<").replace(">54<", ">0<")):
+            errores, fuente, guardar = await self.con_ficha([PARTIDO], html, filas=[[FILA]])
+            self.assertFalse(errores)
+            fuente.assert_awaited_once()
+            entrega = guardar.call_args.args[0]["resultados"][0]
+            self.assertEqual((entrega["fuente"], entrega["marcador_local"], entrega["marcador_visitante"]), (URL, 58, 29))
+        _, fuente, guardar = await self.con_ficha([PARTIDO], HTML_FICHA.replace("Jornada 5", "Jornada 7"))
+        guardar.assert_not_called()
+        fuente.assert_not_awaited()
+        cero = HTML_FICHA.replace(">56<", ">0<").replace(">54<", ">0<").replace('class="fila_color_tabla"', 'data-estado="Finalizado"')
+        _, _, guardar = await self.con_ficha([PARTIDO], cero)
+        self.assertEqual(guardar.call_count, 1)
+
+    async def test_entrega_no_confirmada_desde_la_ficha_no_se_repite_en_el_calendario(self):
+        errores, fuente, guardar = await self.con_ficha([PARTIDO], guardar=Mock(side_effect=RuntimeError("HTTP 409")))
+        self.assertTrue(errores)
+        fuente.assert_not_awaited()
+        guardar.assert_called_once()
+
+    async def test_si_falla_la_ficha_se_conserva_la_consulta_por_grupo(self):
+        fuente = AsyncMock(return_value=[FILA])
+        guardar = Mock(return_value={"guardados": 1})
+        with patch.object(club, "leer_ficha_club", side_effect=TimeoutError()):
+            errores = await club.recuperar([PARTIDO], {**CONFIG, "club_results_url": FICHA}, fuente, guardar)
+        self.assertFalse(errores)
+        fuente.assert_awaited_once()
+        self.assertEqual(guardar.call_args.args[0]["resultados"][0]["fuente"], URL)
+
+    async def test_una_restriccion_en_la_ficha_detiene_las_lecturas(self):
+        for estado in (403, 429):
+            fuente, guardar = AsyncMock(), Mock()
+            with patch.object(club, "build_opener") as cliente:
+                cliente.return_value.open.side_effect = HTTPError(FICHA, estado, "restringida", {}, None)
+                with self.assertRaises(club.FuenteRestringida):
+                    await club.recuperar([PARTIDO], {**CONFIG, "club_results_url": FICHA}, fuente, guardar)
+            fuente.assert_not_awaited()
+            guardar.assert_not_called()
+
     async def ejecutar(self, partidos, filas):
         fuente = AsyncMock(side_effect=filas)
         guardar = Mock(return_value={"guardados": 1})

@@ -4,6 +4,7 @@
   "season": "2026-2027",
   "province": "cadiz",
   "province_base_url": "https://www.andaluzabaloncesto.org/cadiz",
+  "club_results_url": "https://www.andaluzabaloncesto.org/cadiz/resultados-club-196/adesa-80",
 
   "competitions": [
     "https://www.andaluzabaloncesto.org/cadiz/delegacion-competicion-2740/comp-copa-andalucia-a",
