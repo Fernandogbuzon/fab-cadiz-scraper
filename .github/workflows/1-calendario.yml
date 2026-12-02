@@ -21,6 +21,8 @@ jobs:
   actualizar-calendario:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      scraping: ${{ steps.scraping.outcome }}
     env:
       TZ: Europe/Madrid
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -53,6 +55,7 @@ jobs:
           playwright install --with-deps chromium
 
       - name: Ejecutar scraper completo
+        id: scraping
         env:
           CENTRAL_SUPABASE_URL: ${{ secrets.CENTRAL_SUPABASE_URL }}
           CENTRAL_SUPABASE_SERVICE_KEY: ${{ secrets.CENTRAL_SUPABASE_SERVICE_KEY }}
@@ -67,3 +70,12 @@ jobs:
           echo "**Hora España:** $(date '+%d/%m/%Y %H:%M')" >> "$GITHUB_STEP_SUMMARY"
           echo "**Estado:** ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
           echo "Ejecuciones diarias a las 12:17 y 23:47 (Europe/Madrid)." >> "$GITHUB_STEP_SUMMARY"
+
+  avisar-al-club:
+    needs: actualizar-calendario
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (needs.actualizar-calendario.outputs.scraping == 'success' || needs.actualizar-calendario.outputs.scraping == 'failure')
+    permissions:
+      id-token: write
+    uses: ./.github/workflows/avisar-cambios-fab.yml

@@ -1,0 +1,23 @@
+name: Avisar a la web del club
+
+on: workflow_call
+
+jobs:
+  avisar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      id-token: write
+    steps:
+      - name: Solicitar la sincronización de los cambios en CLUB
+        shell: bash
+        run: |
+          token=$(curl --silent --show-error --fail --max-time 15 --get --data-urlencode 'audience=adesa80.com' \
+            --header "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" \
+            | jq -er '.value | strings | select(length > 0)')
+          echo "::add-mask::$token"
+          codigo=$(curl --silent --show-error --max-time 120 --request POST \
+            --header "Authorization: Bearer $token" --output /dev/null --write-out '%{http_code}' \
+            https://adesa80.com/api/jobs/cambios-fab)
+          echo "La web del club respondió HTTP $codigo"
+          [[ "$codigo" == 2?? ]]
