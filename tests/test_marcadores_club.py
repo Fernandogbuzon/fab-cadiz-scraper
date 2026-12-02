@@ -149,7 +149,8 @@ class CalendarioEnNavegador(unittest.IsolatedAsyncioTestCase):
                 seleccionado = " selected" if estado.get(nombre) == ["2"] else ""
                 controles.append(f'<select name="{nombre}" onchange="this.form.submit()">'
                                  f'<option value="1">Otro</option><option value="2"{seleccionado}>{opcion}</option></select>')
-            tabla = f"""<div id="calendario"><header class="nombre_tabla"><h5>Jornada 5</h5></header>
+            tabla = f"""<div id="calendario"><header class="nombre_tabla"><h4>CALENDARIO</h4></header>
+                <header class="nombre_tabla"><h5>Jornada 5</h5></header>
                 <div class="table-responsive"><table><tbody><tr data-estado="{estado_partido[0]}"><td>ADESA 80</td><td>{marcador[0]}</td>
                 <td>{marcador[1]}</td><td>UBJerez BLANCO</td><td><strong>29/11/2026<br>10:30</strong></td>
                 <td>Local</td></tr></tbody></table></div></div>"""
@@ -174,5 +175,23 @@ class CalendarioEnNavegador(unittest.IsolatedAsyncioTestCase):
                     marcador[:] = puntos
                     with self.assertRaisesRegex(Exception, "Marcador (ilegible|incompleto)"):
                         await club.leer_grupo(pagina, URL, "Minibasket Masculino", "Regular", "GRUPO-B")
+            finally:
+                await navegador.close()
+
+    async def test_jornada_sin_cabecera_no_se_confunde_con_el_titulo(self):
+        from playwright.async_api import Error, async_playwright
+        from scraper_common import extraer_partidos_pagina
+
+        async with async_playwright() as pw:
+            navegador = await pw.chromium.launch()
+            try:
+                pagina = await navegador.new_page()
+                await pagina.set_content("""
+                    <div id="calendario"><header class="nombre_tabla"><h4>CALENDARIO</h4></header>
+                    <header class="nombre_tabla"><strong>Jornada 5</strong></header>
+                    <div class="table-responsive"><table></table></div></div>
+                """)
+                with self.assertRaisesRegex(Error, "Jornada sin cabecera"):
+                    await extraer_partidos_pagina(pagina)
             finally:
                 await navegador.close()

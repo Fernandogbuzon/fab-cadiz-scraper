@@ -130,6 +130,7 @@ async def extraer_partidos_pagina(page) -> list[dict]:
 
             headers.forEach(header => {
                 const h5 = header.querySelector('h5');
+                if (!h5 && header.querySelector('h4')?.textContent.trim().toUpperCase() === 'CALENDARIO') return;
                 if (!h5) throw new Error('Jornada sin cabecera en el calendario FAB');
                 const jornadaText = h5.textContent.trim().replace(/\\s+/g, ' ');
 
