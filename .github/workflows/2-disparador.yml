@@ -20,6 +20,8 @@ jobs:
   detectar-y-scrapear:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      scraping: ${{ steps.scraping.outcome }}
     env:
       TZ: Europe/Madrid
       SCRAPER_PENDING_FILE: .scraper-pending.json
@@ -57,6 +59,7 @@ jobs:
           playwright install --with-deps chromium
 
       - name: Scraping de resultados
+        id: scraping
         if: steps.check.outputs.pendientes == 'true'
         env:
           CENTRAL_SUPABASE_URL: ${{ secrets.CENTRAL_SUPABASE_URL }}
@@ -79,3 +82,12 @@ jobs:
           elif [ "${{ steps.check.outcome }}" = "success" ] && [ "${{ steps.check.outputs.pendientes }}" = "false" ]; then
             echo "No hay consultas pendientes; no se ha instalado ni iniciado el navegador." >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  avisar-al-club:
+    needs: detectar-y-scrapear
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (needs.detectar-y-scrapear.outputs.scraping == 'success' || needs.detectar-y-scrapear.outputs.scraping == 'failure')
+    permissions:
+      id-token: write
+    uses: ./.github/workflows/avisar-cambios-fab.yml

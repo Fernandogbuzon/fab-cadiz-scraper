@@ -11,6 +11,25 @@ permissions:
   contents: read
 
 jobs:
+  manifiesto:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: prueba
+        ports:
+          - 5432/tcp
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 2s --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Comprobar el manifiesto público en PostgreSQL
+        env:
+          PGPASSWORD: prueba
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+        run: psql -X -h localhost -U postgres -d postgres -f tests/manifiesto_publico.sql
+
   tests:
     runs-on: ubuntu-latest
     timeout-minutes: 5

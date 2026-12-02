@@ -109,6 +109,12 @@ afecte sólo a ese partido.
   escrituras incompletas de la versión anterior.
 
 El calendario comprueba CENTRAL antes de instalar Chromium o consultar la FAB.
+Cuando una pasada llega a ejecutar el scraper en `main`, avisa a la web de
+ADESA mediante un token temporal de GitHub Actions. CLUB compara las huellas
+de los datos públicos que devuelve `fab_manifiesto_publico()` en CENTRAL.
+Una corrección o una baja cambia la huella del grupo afectado. El cron diario
+de CLUB también hace esta comprobación para recuperar avisos perdidos.
+La función se instala con `sql/007_fab_manifiesto_publico.sql`.
 Un HTTP 402 identifica una restricción de Supabase. Si la causa es
 `exceed_egress_quota`, el registro de Actions indica que se ha agotado la
 transferencia y la siguiente ejecución programada vuelve a comprobar el acceso.
