@@ -2,12 +2,14 @@
 import asyncio
 import argparse
 from collections import Counter, defaultdict
+from contextlib import AsyncExitStack
 from datetime import datetime
 import json
 import os
 from pathlib import Path
 import re
 import sys
+from urllib.error import HTTPError
 from urllib.parse import unquote, urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
@@ -47,7 +49,71 @@ def comprobar_respuesta(respuesta, url):
     if estado != 200 or (destino.scheme, destino.netloc, unquote(destino.path).rstrip("/")) != (
         origen.scheme, origen.netloc, unquote(origen.path).rstrip("/")
     ):
-        raise RuntimeError(f"No se pudo verificar la página de competición (HTTP {estado})")
+        raise RuntimeError(f"No se pudo verificar la página de la FAB (HTTP {estado})")
+
+
+def leer_ficha_club(url, club):
+    forma = urlsplit(url)
+    if not (forma.scheme == "https" and forma.netloc == "www.andaluzabaloncesto.org"
+            and re.fullmatch(r"/cadiz/resultados-club-\d+/[^/]+", forma.path)
+            and not forma.query and not forma.fragment):
+        raise ValueError(f"URL de ficha FAB no válida: {url}")
+    try:
+        with build_opener(SinRedirecciones()).open(url, timeout=30) as respuesta:
+            comprobar_respuesta(respuesta, url)
+            pagina = respuesta.read().decode(respuesta.headers.get_content_charset() or "utf-8")
+    except HTTPError as error:
+        with error:
+            comprobar_respuesta(error, url)
+        raise
+    return extraer_ficha_club(pagina, club)
+
+
+def extraer_ficha_club(pagina, club):
+    from lxml import html
+    documento = html.fromstring(pagina)
+    nombres = documento.xpath('//article[contains(concat(" ", normalize-space(@class), " "), " tarjetas_equipos ")]/header/h5')
+    if len(nombres) != 1 or slugify(nombres[0].text_content()) != slugify(club):
+        raise ValueError("La ficha de la FAB no identifica al club configurado")
+    calendario = documento.get_element_by_id("calendarios")
+    grupos = {}
+    for cabecera in calendario.xpath('.//header[starts-with(@id, "pestana_competicion_calendario_")]'):
+        id_comp = cabecera.get("id").removeprefix("pestana_competicion_calendario_")
+        nombre = slugify(cabecera.xpath("string(h4)"))
+        comp = calendario.get_element_by_id(f"capa_competicion_calendario_{id_comp}")
+        for cab_grupo in comp.xpath('./header[starts-with(@id, "pestana_calendario_")]'):
+            etiquetas = re.split(r"\s+-\s+", cab_grupo.xpath("string(h4)").strip())
+            if len(etiquetas) != 3:
+                continue  # El calendario individual permite seleccionar los tres filtros por separado.
+            contexto = (id_comp, nombre, *map(slugify, etiquetas))
+            if contexto in grupos:
+                raise ValueError(f"Grupo duplicado en la ficha FAB: {etiquetas}")
+            grupo = comp.get_element_by_id(cab_grupo.get("id").replace("pestana_", "capa_", 1))
+            filas = grupos[contexto] = []
+            for jornada in grupo.xpath("./header[h5]"):
+                tabla = jornada.getnext()
+                if tabla is None or tabla.tag != "table":
+                    raise ValueError("Jornada sin tabla en la ficha FAB")
+                for fila in tabla.xpath("./tbody/tr"):
+                    celdas = fila.xpath("./td")
+                    if (len(celdas) != 6 or "puntos_locales" not in celdas[1].classes
+                            or "puntos_visitantes" not in celdas[2].classes):
+                        raise ValueError("Fila de calendario ilegible en la ficha FAB")
+                    local, ml, mv, visitante = (c.text_content().strip() for c in celdas[:4])
+                    if not any(es_equipo_del_club(equipo, club) for equipo in (local, visitante)):
+                        continue
+                    completos = bool(re.fullmatch(r"[0-9]{1,3}", ml) and re.fullmatch(r"[0-9]{1,3}", mv))
+                    estados = fila.xpath('descendant-or-self::*/@data-estado | descendant-or-self::*/@aria-label | '
+                                         'descendant-or-self::*/@title | .//*[contains(concat(" ",normalize-space(@class)," ")," estado ")]')
+                    cierre = any((e if isinstance(e, str) else e.text_content()).strip().casefold()
+                                 in {"finalizado", "partido finalizado", "resultado final"} for e in estados)
+                    filas.append(dict(local=local, visitante=visitante, fecha=celdas[4].xpath("string(strong/text()[1])").strip(),
+                                      jornada=jornada.xpath("string(h5)").strip(), es_resultado=completos,
+                                      marcador_local=int(ml) if completos else None, marcador_visitante=int(mv) if completos else None,
+                                      finalizado_explicito=cierre))
+    if not grupos:
+        raise ValueError("La FAB no devolvió calendarios en la ficha del club")
+    return grupos
 
 
 def opcion_unica(opciones, nombre):
@@ -107,6 +173,46 @@ def turno_actual():
     return ahora.date().toordinal() * 4 + sum(ahora.hour >= hora for hora in (9, 13, 17, 21)) - 1
 
 
+def entregar_coincidencias(candidatos, filas, fuente, publicar, errores):
+    guardados = 0
+    sin_confirmar = []
+    por_partido = defaultdict(list)
+    for fila in filas:
+        por_partido[clave_partido(fila)].append(fila)
+    repeticiones = Counter(map(clave_partido, candidatos))
+    for candidato in candidatos:
+        clave = clave_partido(candidato)
+        coincidencias = por_partido.get(clave, [])
+        if not all(clave) or repeticiones[clave] > 1 or len(coincidencias) > 1:
+            errores.append(f"Identidad ambigua o incompleta para {candidato['id']}")
+            continue
+        if not coincidencias:
+            sin_confirmar.append(candidato)
+            continue
+        fila = coincidencias[0]
+        if not jornada_compatible(candidato, fila):
+            errores.append(f"Jornada diferente para {candidato['id']}")
+            continue
+        local, visitante = fila["marcador_local"], fila["marcador_visitante"]
+        if not fila["es_resultado"] or not all(type(v) is int and 0 <= v <= 999 for v in (local, visitante)):
+            sin_confirmar.append(candidato)
+            continue
+        if local == visitante == 0 and not fila.get("finalizado_explicito"):
+            print(f"{candidato['id']}: 0–0 sin cierre acreditado en la fila de la FAB")
+            sin_confirmar.append(candidato)
+            continue
+        resultado = {k: candidato[k] for k in ("id", "group_id", "fecha", "local", "visitante")}
+        resultado.update(marcador_local=local, marcador_visitante=visitante, fuente=fuente)
+        try:
+            if publicar({"resultados": [resultado]}).get("guardados") != 1:
+                raise ValueError("CLUB no ha confirmado la entrega")
+            guardados += 1
+            print(f"{candidato['id']}: confirmado {local}–{visitante} en {fuente}")
+        except Exception as error:
+            errores.append(f"Error al entregar {candidato['id']}: {error}")
+    return guardados, sin_confirmar
+
+
 async def recuperar(partidos, config, leer, publicar, *, turno=None):
     urls = defaultdict(list)
     for url in config["competitions"]:
@@ -125,16 +231,38 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None):
             continue
         grupos[competicion[0], p["categoria"], p["fase"], p["grupo"]].append(p)
 
+    ficha = config.get("club_results_url")
+    por_grupo = {}
+    if ficha and grupos:
+        try:
+            por_grupo = leer_ficha_club(ficha, config["team_name"])
+        except FuenteRestringida:
+            raise
+        except Exception as error:
+            print(f"No se pudo leer la ficha del club. Se comprobarán los calendarios individuales. {error}")
     guardados = 0
-    orden = sorted(grupos)
+    pendientes = {}
+    for contexto, candidatos in grupos.items():
+        if len({p["group_id"] for p in candidatos}) != 1:
+            errores.append(f"{contexto}: varios grupos de CLUB tienen el mismo contexto federativo")
+            continue
+        if ficha:
+            url, categoria, fase, grupo = contexto
+            ruta = urlsplit(url).path.split("/")
+            referencia = (ruta[-2].removeprefix("delegacion-competicion-"), slugify(unquote(ruta[-1])),
+                          slugify(categoria), slugify(fase), slugify(grupo))
+            entregados, candidatos = entregar_coincidencias(candidatos, por_grupo.get(referencia, []), ficha, publicar, errores)
+            guardados += entregados
+        if candidatos:
+            pendientes[contexto] = candidatos
+
+    orden = sorted(pendientes)
     if orden:
         inicio = (turno_actual() if turno is None else turno) % len(orden)
         orden = (orden[inicio:] + orden[:inicio])[:MAX_GRUPOS]
     for contexto in orden:
-        candidatos = grupos[contexto]
+        candidatos = pendientes[contexto]
         try:
-            if len({p["group_id"] for p in candidatos}) != 1:
-                raise ValueError("Varios grupos de CLUB tienen el mismo contexto federativo")
             filas = await leer(*contexto)
             if not filas:
                 raise ValueError("La FAB no devolvió partidos para este grupo")
@@ -144,38 +272,10 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None):
         except Exception as error:
             errores.append(f"{contexto}: {error}")
             continue
-        por_partido = defaultdict(list)
-        for fila in filas:
-            por_partido[clave_partido(fila)].append(fila)
-        repeticiones = Counter(map(clave_partido, candidatos))
-        for candidato in candidatos:
-            clave = clave_partido(candidato)
-            coincidencias = por_partido.get(clave, [])
-            if not all(clave) or repeticiones[clave] > 1 or len(coincidencias) > 1:
-                errores.append(f"Identidad ambigua o incompleta para {candidato['id']}")
-                continue
-            if not coincidencias:
-                print(f"{candidato['id']}: el encuentro no figura en el grupo consultado")
-                continue
-            fila = coincidencias[0]
-            if not jornada_compatible(candidato, fila):
-                errores.append(f"Jornada diferente para {candidato['id']}")
-                continue
-            local, visitante = fila["marcador_local"], fila["marcador_visitante"]
-            if not fila["es_resultado"] or not all(type(v) is int and 0 <= v <= 999 for v in (local, visitante)):
-                continue
-            if local == visitante == 0 and not fila.get("finalizado_explicito"):
-                print(f"{candidato['id']}: 0–0 sin cierre acreditado en la fila de la FAB")
-                continue
-            resultado = {k: candidato[k] for k in ("id", "group_id", "fecha", "local", "visitante")}
-            resultado.update(marcador_local=local, marcador_visitante=visitante, fuente=contexto[0])
-            try:
-                if publicar({"resultados": [resultado]}).get("guardados") != 1:
-                    raise ValueError("CLUB no ha confirmado la entrega")
-                guardados += 1
-                print(f"{candidato['id']}: confirmado {local}–{visitante} en {contexto[0]}")
-            except Exception as error:
-                errores.append(f"Error al entregar {candidato['id']}: {error}")
+        entregados, sin_confirmar = entregar_coincidencias(candidatos, filas, contexto[0], publicar, errores)
+        guardados += entregados
+        for candidato in sin_confirmar:
+            print(f"{candidato['id']}: sin marcador confirmado en el grupo consultado")
     print(f"{len(partidos)} candidatos de CLUB, {guardados} marcadores entregados")
     return errores
 
@@ -193,18 +293,22 @@ async def main(comprobar=False):
     if not partidos:
         print("CLUB no tiene marcadores pendientes en la ventana de recuperación.")
         return
-    from playwright.async_api import async_playwright
     config = json.loads(Path(__file__).with_name("team_config.json").read_text(encoding="utf-8"))
-    async with async_playwright() as pw:
-        navegador = await pw.chromium.launch()
-        try:
-            pagina = await navegador.new_page(locale="es-ES", timezone_id="Europe/Madrid")
-            pagina.set_default_timeout(15_000)
-            async def leer(*contexto):
-                return await leer_grupo(pagina, *contexto)
-            errores = await recuperar(partidos, config, leer, api_club)
-        finally:
-            await navegador.close()
+    async with AsyncExitStack() as recursos:
+        pagina = None
+
+        async def leer(*contexto):
+            nonlocal pagina
+            if pagina is None:
+                from playwright.async_api import async_playwright
+                pw = await recursos.enter_async_context(async_playwright())
+                navegador = await pw.chromium.launch()
+                recursos.push_async_callback(navegador.close)
+                pagina = await navegador.new_page(locale="es-ES", timezone_id="Europe/Madrid")
+                pagina.set_default_timeout(15_000)
+            return await leer_grupo(pagina, *contexto)
+
+        errores = await recuperar(partidos, config, leer, api_club)
     if errores:
         raise RuntimeError("\n".join(errores))
 
