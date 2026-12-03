@@ -15,6 +15,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from scraper_config import cargar_config
 from scraper_schedule import MADRID, parse_timestamp, pending_matches, utc_now
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -120,8 +121,8 @@ def load_context(cfg: dict) -> tuple[list[dict], dict]:
 
 
 def main() -> None:
-    cfg = json.loads((SCRIPT_DIR / "team_config.json").read_text(encoding="utf-8"))
     now = utc_now()
+    cfg = cargar_config(SCRIPT_DIR / "team_config.json", ahora=now)
     matches, retries = fetch_context(cfg, now)
     due = pending_matches(matches, retries, cfg, now)
     print(f"Hora Madrid: {now.astimezone(MADRID):%d/%m/%Y %H:%M}; candidatos: {len(matches)}; pendientes: {len(due)}")

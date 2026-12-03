@@ -4,6 +4,11 @@ on:
     - cron: '37 9,13,17,21 * * *'
       timezone: Europe/Madrid
   workflow_dispatch:
+    inputs:
+      temporada:
+        description: "Temporada a recuperar (YYYY-YYYY). En blanco se usa la configurada."
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -20,6 +25,7 @@ jobs:
       - name: Comprobar si CLUB espera marcadores
         id: comprobar
         env:
+          FAB_TEMPORADA: ${{ inputs.temporada }}
           FAB_MARCADORES_TOKEN: ${{ secrets.FAB_MARCADORES_TOKEN }}
         run: python3 marcadores_club.py --comprobar
       - uses: actions/setup-python@v5
@@ -35,5 +41,6 @@ jobs:
       - name: Confirmar marcadores desde la FAB
         if: steps.comprobar.outputs.pendientes == 'true'
         env:
+          FAB_TEMPORADA: ${{ steps.comprobar.outputs.temporada }}
           FAB_MARCADORES_TOKEN: ${{ secrets.FAB_MARCADORES_TOKEN }}
         run: python marcadores_club.py
