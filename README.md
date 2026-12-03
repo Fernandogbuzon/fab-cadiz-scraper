@@ -148,3 +148,21 @@ python -m unittest discover -s tests -v
 `--check` no abre el navegador ni modifica el estado. `--reset` limpia los reintentos.
 `intentos_resultados.json` queda como respaldo local; `.scraper-pending.json` es una
 instantánea efímera de CI y no contiene credenciales.
+
+### Publicar desde una ficha oficial guardada
+
+Si la FAB devuelve HTTP 403 a GitHub Actions y la ficha pública del club se
+puede consultar en el navegador, un mantenedor puede guardar esa página como
+HTML y usarla para confirmar partidos pendientes. Desde la raíz del repositorio,
+indica las fechas en que se jugaron los partidos, en orden día/mes/año.
+
+```sh
+python scripts/preparar_ficha_club.py ficha-publica.html 29/11/2026 02/12/2026 > ficha-recortada.html
+gh workflow run 4-ficha-guardada.yml --ref main -F ficha_html=@ficha-recortada.html
+```
+
+El primer comando extrae sólo las filas con resultado del club y las cabeceras
+que identifican su competición, grupo y jornada. Revisa los marcadores antes
+del segundo comando. El trabajo coteja las filas con los pendientes de CLUB,
+omite las que ya no tienen un partido pendiente y publica los marcadores
+confirmados en una transacción. Si la identidad es ambigua, pide revisar el lote.

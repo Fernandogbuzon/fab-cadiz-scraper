@@ -69,9 +69,14 @@ def leer_ficha_club(url, club):
     return extraer_ficha_club(pagina, club)
 
 
-def extraer_ficha_club(pagina, club):
+def extraer_ficha_club(pagina, club, *, copia_manual=False):
     from lxml import html
-    documento = html.fromstring(pagina)
+    documento = html.fromstring(pagina, parser=html.HTMLParser(no_network=True))
+    if copia_manual:
+        ids = documento.xpath("//@id")
+        if len(set(ids)) != len(ids):
+            raise ValueError("Identificadores repetidos en la copia.")
+    filas_leidas = 0
     nombres = documento.xpath('//article[contains(concat(" ", normalize-space(@class), " "), " tarjetas_equipos ")]/header/h5')
     if len(nombres) != 1 or slugify(nombres[0].text_content()) != slugify(club):
         raise ValueError("La ficha de la FAB no identifica al club configurado")
@@ -95,14 +100,19 @@ def extraer_ficha_club(pagina, club):
                 if tabla is None or tabla.tag != "table":
                     raise ValueError("Jornada sin tabla en la ficha FAB")
                 for fila in tabla.xpath("./tbody/tr"):
+                    filas_leidas += 1
                     celdas = fila.xpath("./td")
                     if (len(celdas) != 6 or "puntos_locales" not in celdas[1].classes
                             or "puntos_visitantes" not in celdas[2].classes):
                         raise ValueError("Fila de calendario ilegible en la ficha FAB")
                     local, ml, mv, visitante = (c.text_content().strip() for c in celdas[:4])
-                    if not any(es_equipo_del_club(equipo, club) for equipo in (local, visitante)):
-                        continue
                     completos = bool(re.fullmatch(r"[0-9]{1,3}", ml) and re.fullmatch(r"[0-9]{1,3}", mv))
+                    if copia_manual and not completos and (ml not in ("", "-") or mv not in ("", "-")):
+                        raise ValueError("Marcador parcial o ilegible en la copia.")
+                    if not any(es_equipo_del_club(equipo, club) for equipo in (local, visitante)):
+                        if copia_manual and completos:
+                            raise ValueError("El marcador no es del club.")
+                        continue
                     estados = fila.xpath('descendant-or-self::*/@data-estado | descendant-or-self::*/@aria-label | '
                                          'descendant-or-self::*/@title | .//*[contains(concat(" ",normalize-space(@class)," ")," estado ")]')
                     cierre = any((e if isinstance(e, str) else e.text_content()).strip().casefold()
@@ -111,6 +121,8 @@ def extraer_ficha_club(pagina, club):
                                       jornada=jornada.xpath("string(h5)").strip(), es_resultado=completos,
                                       marcador_local=int(ml) if completos else None, marcador_visitante=int(mv) if completos else None,
                                       finalizado_explicito=cierre))
+    if copia_manual and filas_leidas != len(documento.xpath("//tr[td]")):
+        raise ValueError("Filas fuera del calendario validado.")
     if not grupos:
         raise ValueError("La FAB no devolvió calendarios en la ficha del club")
     return grupos
