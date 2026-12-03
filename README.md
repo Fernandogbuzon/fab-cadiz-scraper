@@ -6,7 +6,7 @@ esquema para la programación adaptativa.
 
 ## Categorías y equipos de ADESA 80
 
-En 2026/27 se siguen completas las Copas Andalucía A y B, Primer Año, Liga
+Se siguen completas las Copas Andalucía A y B, Primer Año, Liga
 Pre-Minibasket y Programa Babybasket. En cada pasada general se recorren las
 categorías, fases y grupos publicados por la FAB. Con `discover_club_competitions`
 activado también se explora el índice de Cádiz. En las competiciones adicionales
@@ -19,6 +19,31 @@ variantes como «ADESA 80 A» y «ADESA 80 B» por su nombre exacto. Una inscrip
 con un nombre comercial sin la marca requiere identificarla explícitamente.
 Las altas de partidos incluyen el grupo en su clave. Los partidos ya publicados
 conservan su identificador y sus enlaces.
+
+Con `"season": "auto"`, calendario, detector y recuperación de marcadores cambian
+de temporada el 1 de julio a las 00:00 de Madrid. Para consultar una temporada
+concreta se admite, por ejemplo, `"season": "2026-2027"`. Una consulta histórica
+conserva los IDs federativos de sus URLs. Un ID ya vinculado a una temporada
+conserva en ella los partidos aplazados más allá de junio. Ante un ID nuevo o
+reutilizado, el calendario exige fechas que permitan atribuir el grupo a la
+temporada seleccionada antes de guardar sus resultados y su clasificación.
+
+Si la FAB reutiliza un ID de la edición anterior, el registro muestra la URL y
+la temporada ya asociada. Comprueba en la ficha oficial el calendario, las
+jornadas y los equipos de la **nueva edición**. Sólo tras confirmarlo, añade
+a `team_config.json` la URL exacta del registro y la temporada verificada, por
+ejemplo:
+
+```json
+"competition_season_overrides": {
+  "https://www.andaluzabaloncesto.org/cadiz/delegacion-competicion-2741/comp-copa-andalucia-b": "2027-2028"
+}
+```
+
+Ejecuta de nuevo el calendario. La nueva edición recibe sus propias claves de
+competición y partidos. Los grupos con fechas de ambas ediciones quedan pendientes
+de revisión; la siguiente temporada requiere una nueva confirmación si se vuelve
+a reutilizar el ID.
 
 ## Plan de mejora aplicado
 
@@ -79,11 +104,26 @@ recupera marcadores que la FAB publica tarde. Requiere el secreto dedicado
 `FAB_MARCADORES_TOKEN` para leer candidatos y entregar marcadores en
 `https://adesa80.com/api/jobs/marcadores-fab`. Sólo prepara Chromium si hay candidatos.
 
+En **Actions → 3. Marcadores pendientes de ADESA → Run workflow**, el campo
+opcional `temporada` permite recuperar otro curso. En terminal, por ejemplo,
+`python marcadores_club.py --temporada 2025-2026 --comprobar` cuenta los
+pendientes de ese curso. Al quitar `--comprobar` se buscan y entregan los
+marcadores que todavía publica la FAB. El cron utiliza la temporada configurada.
+
+Para desplegar este contrato, aplica primero en CLUB la migración
+`20261203123000_pendientes_fab_por_temporada.sql` de `adesa-digital`, despliega
+después el endpoint `/api/jobs/marcadores-fab` que acepta la temporada y activa
+por último esta versión del trabajador.
+
 La [ficha oficial de ADESA 80](https://www.andaluzabaloncesto.org/cadiz/resultados-club-196/adesa-80)
 reúne los calendarios del club en una sola página. Si un partido sigue sin
 marcador confirmado o la ficha sufre un fallo técnico, se consulta el calendario
 individual de su grupo. Cada pasada abre como máximo 12 grupos individuales y
-rota el primero. Sólo admite las competiciones incluidas en `team_config.json`.
+rota el primero. Con `discover_club_competitions` activo también admite
+competiciones que la ficha oficial identifica por título, categoría, fase y grupo.
+Para los pendientes contrasta los enlaces con el índice de Cádiz, que publica los
+nuevos identificadores de cada curso. Si se desactiva el descubrimiento, usa las
+competiciones configuradas en `team_config.json`.
 
 Para guardar un marcador deben coincidir categoría, fase, grupo, fecha y ambos
 equipos en el mismo orden, además de la jornada cuando consta en los dos sitios.
@@ -119,10 +159,15 @@ Un HTTP 402 identifica una restricción de Supabase. Si la causa es
 `exceed_egress_quota`, el registro de Actions indica que se ha agotado la
 transferencia y la siguiente ejecución programada vuelve a comprobar el acceso.
 Las escrituras masivas de partidos, clasificaciones y reintentos solicitan
-respuesta mínima. Las jornadas con estructura incompleta o con un marcador
-publicado que vuelve en blanco conservan el grupo guardado. El registro recoge
-la incidencia y la pasada continúa con los demás grupos. Los marcadores
-corregidos con ambos tanteos se actualizan. Un torneo provincial descubierto sin categorías
+respuesta mínima. Las jornadas con estructura incompleta conservan el grupo guardado.
+Si la FAB deja en blanco un marcador ya publicado, se conserva su tanteo guardado,
+se incorporan los resultados nuevos del mismo grupo y se calcula la clasificación
+con ambos. Los marcadores corregidos con ambos tanteos se actualizan. El calendario
+y el detector sólo aceptan un 0–0 cuando la fila declara que el partido ha finalizado.
+Los 0–0 guardados antes de este cambio carecen de información sobre ese cierre.
+Se conservan mientras la federación no publique una corrección y se registra la
+incidencia si la lectura actual tampoco los confirma.
+Un torneo provincial descubierto sin categorías
 queda para la siguiente pasada. Una competición configurada sin calendario se
 registra como incidencia.
 

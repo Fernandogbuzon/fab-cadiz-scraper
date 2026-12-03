@@ -1,4 +1,10 @@
+import json
+import tempfile
 import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+from scraper_config import cargar_config
 
 from scraper_common import (
     build_lookup_key,
@@ -15,6 +21,21 @@ from scraper_common import (
 
 
 class ScraperCommonTests(unittest.TestCase):
+    def test_automatic_season_rollover_at_midnight_in_madrid_and_pinned_season(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ruta = Path(directory) / "team_config.json"
+            ruta.write_text(json.dumps({"season": "auto"}))
+            for year in (2026, 2027, 2028):
+                antes = datetime(year, 6, 30, 21, 59, tzinfo=timezone.utc)
+                despues = datetime(year, 6, 30, 22, 0, tzinfo=timezone.utc)
+                self.assertEqual(cargar_config(ruta, ahora=antes)["season"], f"{year - 1}-{year}")
+                self.assertEqual(cargar_config(ruta, ahora=despues)["season"], f"{year}-{year + 1}")
+            ruta.write_text(json.dumps({"season": "2023-2024"}))
+            self.assertEqual(cargar_config(ruta, ahora=despues)["season"], "2023-2024")
+            ruta.write_text(json.dumps({"season": "2023-2025"}))
+            with self.assertRaises(ValueError):
+                cargar_config(ruta)
+
     def test_seasonal_keys_preserve_history(self):
         self.assertEqual(
             competition_storage_slug("copa-andalucia-a", "2026-2027"),

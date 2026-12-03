@@ -1,4 +1,6 @@
 import os
+import tempfile
+from pathlib import Path
 import unittest
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
@@ -116,8 +118,72 @@ class Recuperacion(unittest.IsolatedAsyncioTestCase):
         fuente.assert_awaited_once_with(URL, PARTIDO["categoria"], PARTIDO["fase"], PARTIDO["grupo"])
         guardar.assert_called_once_with({"resultados": [{
             "id": "p1", "group_id": "g1", "local": PARTIDO["local"], "visitante": PARTIDO["visitante"],
-            "fecha": "29/11/2026", "marcador_local": 58, "marcador_visitante": 29, "fuente": URL,
+            "fecha": "29/11/2026", "temporada": "2026-2027", "marcador_local": 58, "marcador_visitante": 29, "fuente": URL,
         }]})
+
+    async def test_ficha_con_id_anual_nuevo_y_competicion_descubierta_sin_filtros_web(self):
+        nueva = {**PARTIDO, "competicion": "Liguilla provincial"}
+        documento = HTML_FICHA.replace("2741", "4001").replace("Comp. Copa Andalucía B", "Liguilla provincial")
+        config = {**CONFIG, "club_results_url": FICHA, "discover_club_competitions": True}
+        guardar, calendario = Mock(return_value={"guardados": 1}), AsyncMock()
+        with patch.object(club, "leer_html_fab", return_value=documento) as fuente:
+            errores = await club.recuperar([nueva], config, calendario, guardar)
+            fuente.assert_called_once_with(FICHA)
+        self.assertFalse(errores)
+        calendario.assert_not_awaited()
+        self.assertEqual(guardar.call_args.args[0]["resultados"][0]["fuente"], FICHA)
+
+    async def test_consulta_url_vigente_si_la_fab_renumera_competiciones(self):
+        nueva = URL.replace("2741", "3999")
+        documento = HTML_FICHA.replace("2741", "3999").replace(">54<", "><")
+        indice = f'<a href="{nueva}">Comp. Copa Andalucía B</a><a href="https://otro.test/cadiz/delegacion-competicion-3999/comp-copa-andalucia-b">Comp. Copa Andalucía B</a>'
+        config = {**CONFIG, "club_results_url": FICHA, "discover_club_competitions": True}
+        guardar, calendario = Mock(return_value={"guardados": 1}), AsyncMock(return_value=[FILA])
+        with patch.object(club, "leer_html_fab", side_effect=[documento, indice]):
+            errores = await club.recuperar([PARTIDO], config, calendario, guardar)
+        self.assertFalse(errores)
+        calendario.assert_awaited_once_with(nueva, PARTIDO["categoria"], PARTIDO["fase"], PARTIDO["grupo"])
+        self.assertEqual(guardar.call_args.args[0]["resultados"][0]["fuente"], nueva)
+
+    async def test_no_consulta_id_caducado_si_la_ficha_ya_publica_otro(self):
+        documento = HTML_FICHA.replace("2741", "3999").replace(">54<", "><")
+        config = {**CONFIG, "club_results_url": FICHA, "discover_club_competitions": True}
+        guardar, calendario = Mock(), AsyncMock()
+        with patch.object(club, "leer_html_fab", side_effect=[documento, TimeoutError()]):
+            errores = await club.recuperar([PARTIDO], config, calendario, guardar)
+        self.assertTrue(errores)
+        guardar.assert_not_called()
+        calendario.assert_not_awaited()
+
+    async def test_competiciones_descubiertas_homonimas_no_comparten_grupo(self):
+        config = {**CONFIG, "club_results_url": FICHA, "discover_club_competitions": True}
+        grupos = club.extraer_ficha_club(HTML_FICHA, "ADESA 80")
+        clave, filas = next(iter(grupos.items()))
+        grupos[("3000", *clave[1:])] = filas
+        guardar, calendario = Mock(), AsyncMock()
+        with patch.object(club, "leer_ficha_club", return_value=grupos):
+            errores = await club.recuperar([PARTIDO], config, calendario, guardar)
+        self.assertTrue(errores)
+        guardar.assert_not_called()
+        calendario.assert_not_awaited()
+
+    async def test_contextos_que_apuntan_al_mismo_selector_son_ambiguos(self):
+        otro = {**PARTIDO, "id": "p2", "group_id": "g2", "grupo": "Grupo B"}
+        errores, fuente, guardar = await self.ejecutar([PARTIDO, otro], [[FILA], [FILA]])
+        self.assertTrue(errores)
+        fuente.assert_not_awaited()
+        guardar.assert_not_called()
+
+    async def test_separa_dos_filas_solo_si_la_jornada_demuestra_una_unica_coincidencia(self):
+        otra = {**FILA, "jornada": "Jornada 6", "marcador_local": 80}
+        correcta = {**FILA, "jornada": "Jornada 05 - 29/11/2026"}
+        errores, _, guardar = await self.ejecutar([PARTIDO], [[otra, correcta]])
+        self.assertFalse(errores)
+        self.assertEqual(guardar.call_args.args[0]["resultados"][0]["marcador_local"], 58)
+        for duplicada in [correcta, FILA]:
+            errores, _, guardar = await self.ejecutar([PARTIDO], [[duplicada, correcta]])
+            self.assertTrue(errores)
+            guardar.assert_not_called()
 
     async def test_no_infiere_resultados_ambiguos_parciales_o_de_otro_partido(self):
         for filas in ([FILA, FILA], [{**FILA, "marcador_visitante": None}],
@@ -177,13 +243,37 @@ class Recuperacion(unittest.IsolatedAsyncioTestCase):
             club.comprobar_respuesta(Mock(status=200, headers={}, url="https://otro.test"), URL)
         self.assertIsNone(club.SinRedirecciones().redirect_request(None, None, 302, "", {}, "https://otro.test"))
 
-    async def test_precheck_y_lista_vacia_no_arrancan_navegador_ni_escriben(self):
+    @patch.object(club, "cargar_config", return_value=CONFIG)
+    async def test_precheck_y_lista_vacia_no_arrancan_navegador_ni_escriben(self, _config):
         with patch.object(club, "api_club", return_value={"partidos": []}) as api:
             await club.main()
-            api.assert_called_once_with()
+            api.assert_called_once_with(temporada="2026-2027")
         with patch.object(club, "api_club", return_value={"partidos": [PARTIDO]}) as api:
             await club.main(comprobar=True)
-            api.assert_called_once_with()
+            api.assert_called_once_with(temporada="2026-2027")
+
+    @patch.object(club, "cargar_config", return_value=CONFIG)
+    async def test_curso_historico_del_precheck_se_conserva_en_la_recuperacion(self, _config):
+        temporada = "2024-2025"
+        candidato = {**PARTIDO, "temporada": temporada, "fecha": "29/11/2024"}
+        with tempfile.TemporaryDirectory() as temp:
+            salida = Path(temp, "outputs")
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(salida)}), \
+                    patch.object(club, "api_club", return_value={"partidos": [candidato]}) as api, \
+                    patch.object(club, "recuperar", new_callable=AsyncMock, return_value=[]) as recuperar:
+                await club.main(comprobar=True, temporada=temporada)
+                recuperar.assert_not_awaited()
+                opciones = dict(linea.split("=") for linea in salida.read_text().splitlines())
+                self.assertEqual(opciones, {"pendientes": "true", "temporada": temporada})
+                await club.main(temporada=opciones["temporada"])
+                self.assertEqual([llamada.kwargs for llamada in api.call_args_list], [{"temporada": temporada}] * 2)
+                self.assertEqual(recuperar.await_args.args[:2], ([candidato], {**CONFIG, "season": temporada}))
+
+    async def test_temporada_manual_invalida_se_rechaza_antes_de_consultar(self):
+        with patch.object(club, "api_club") as api:
+            with self.assertRaises(ValueError):
+                await club.main(comprobar=True, temporada="2024-2026")
+            api.assert_not_called()
 
     async def test_acepta_el_cero_cero_explicito_y_respeta_el_numero_de_jornada(self):
         cero = {**FILA, "marcador_local": 0, "marcador_visitante": 0, "finalizado_explicito": True}

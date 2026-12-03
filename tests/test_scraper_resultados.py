@@ -39,10 +39,20 @@ class MemoryQuery:
         self.filters = []
         self.rows = []
         self.columns = []
+        self.sort_field = None
+        self.window = slice(None)
 
-    def select(self, columns):
+    def select(self, columns, **_kwargs):
         self.operation = "select"
         self.columns = [field.strip() for field in columns.split(",")]
+        return self
+
+    def order(self, field):
+        self.sort_field = field
+        return self
+
+    def range(self, first, last):
+        self.window = slice(first, last + 1)
         return self
 
     def eq(self, field, value):
@@ -73,7 +83,9 @@ class MemoryQuery:
 
         if self.operation == "select":
             rows = [{field: row[field] for field in self.columns if field in row} for row in table if matches(row)]
-            return SimpleNamespace(data=copy.deepcopy(rows))
+            if self.sort_field:
+                rows.sort(key=lambda row: row[self.sort_field])
+            return SimpleNamespace(data=copy.deepcopy(rows[self.window]), count=len(rows))
         if self.operation == "delete":
             self.client.tables[self.table] = [row for row in table if not matches(row)]
         elif self.operation == "upsert":
@@ -175,6 +187,48 @@ class ResultWriteTests(unittest.TestCase):
             self.assertEqual(scraper.actualizar_supabase_resultados([source], group_id="group-a"), set())
         self.assertFalse(db.tables["matches"][0]["es_resultado"])
 
+    def test_similar_opponent_and_neighboring_fixture_do_not_confirm_a_result(self):
+        for incorrect in ({"visitante": "CB Cádiz B"}, {"fecha": "17/10/2026"},
+                          {"jornada": "Jornada 2"}, {"fecha": ""}):
+            with self.subTest(incorrect=incorrect):
+                db = MemorySupabase({"matches": [{**self.pending_db_row(), "jornada": "Jornada 1"}]})
+                with patch.object(scraper, "get_supabase", return_value=db):
+                    self.assertEqual(scraper.actualizar_supabase_resultados(
+                        [{**web_match(True), **incorrect}], group_id="group-a"), set())
+                self.assertFalse(db.tables["matches"][0]["es_resultado"])
+
+    def test_conflicting_duplicates_in_either_order_hold_only_their_own_score(self):
+        source = web_match(True)
+        contradiction = {**source, "marcador_local": 71}
+        other = {**source, "visitante": "Puerto Real"}
+        for duplicates in ([source, contradiction], [contradiction, source]):
+            with self.subTest(duplicates=duplicates):
+                db = MemorySupabase({"matches": [self.pending_db_row(),
+                    {**self.pending_db_row(), "match_key": "other", "visitante": other["visitante"]}]})
+                with patch.object(scraper, "get_supabase", return_value=db):
+                    self.assertEqual(scraper.actualizar_supabase_resultados(
+                        [*duplicates, other], group_id="group-a"), {"other"})
+                self.assertFalse(db.tables["matches"][0]["es_resultado"])
+
+    def test_zero_zero_requires_explicit_closure(self):
+        for estado in ({}, {"finalizado_explicito": True}):
+            with self.subTest(estado=estado):
+                source = {**web_match(True), "marcador_local": 0, "marcador_visitante": 0, **estado}
+                db = MemorySupabase({"matches": [self.pending_db_row()]})
+                with patch.object(scraper, "get_supabase", return_value=db):
+                    self.assertEqual(scraper.actualizar_supabase_resultados([source], group_id="group-a"),
+                                     {"match-a"} if estado else set())
+
+    def test_second_page_can_make_a_first_page_match_ambiguous(self):
+        first = self.pending_db_row()
+        more = [{**first, "match_key": f"other-{n:03}", "visitante": f"Club {n}"} for n in range(499)]
+        second = {**first, "match_key": "same-teams-again", "jornada": "Jornada 9"}
+        db = MemorySupabase({"matches": [{**first, "jornada": "Jornada 8"}, *more, second]})
+        with patch.object(scraper, "get_supabase", return_value=db):
+            self.assertEqual(scraper.actualizar_supabase_resultados([web_match(True)], group_id="group-a"), set())
+            fuente = {**web_match(True), "jornada": "Jornada 9 - 16/10/2026"}
+            self.assertEqual(scraper.actualizar_supabase_resultados([fuente], group_id="group-a"), {"same-teams-again"})
+
     def test_failed_result_write_raises_instead_of_reporting_success(self):
         db = MemorySupabase({"matches": [self.pending_db_row()]}, fail=("matches", "upsert"))
         with (
@@ -241,6 +295,34 @@ class ResultWriteTests(unittest.TestCase):
         writes = [op for op in db.operations if op[1] == "upsert"]
         self.assertEqual(len(writes), 1)
         self.assertEqual([row["match_key"] for row in writes[0][3]], ["match-a"])
+
+
+class ResultDropdownTests(unittest.IsolatedAsyncioTestCase):
+    def test_normalized_name_must_identify_a_single_choice(self):
+        opciones = [{"text": "Grupo A", "value": "a"}, {"text": "Grupo Ascenso", "value": "ascenso"}]
+        self.assertEqual(scraper.match_opcion_a_carpeta(opciones, "GRUPO-A"), "a")
+        self.assertIsNone(scraper.match_opcion_a_carpeta(opciones[1:], "GRUPO-A"))
+        self.assertIsNone(scraper.match_opcion_a_carpeta(opciones + [{"text": "GRUPO A", "value": "otro"}], "GRUPO-A"))
+
+    async def test_old_competition_prefix_and_single_unrelated_phase_do_not_supply_a_group(self):
+        base = "https://example.test/cadiz/delegacion-competicion-"
+        actual, expected = base + "2741/copa", base + "27/copa"
+        page = MagicMock(url=actual)
+        async def navegar(url, **kwargs):
+            page.url = url
+        page.goto = AsyncMock(side_effect=navegar)
+        opts = [[{"text": "Júnior", "value": "1"}], [{"text": "Final", "value": "2"}]]
+        with (
+            patch.object(scraper, "esperar_pagina", AsyncMock(return_value=True)),
+            patch.object(scraper, "esperar_dropdown_con_opciones", AsyncMock()),
+            patch.object(scraper, "pausa", AsyncMock()),
+            patch.object(scraper, "obtener_opciones", AsyncMock(side_effect=opts)),
+            patch.object(scraper, "seleccionar_dropdown", AsyncMock(return_value=True)),
+            patch.object(scraper, "extraer_partidos_pagina", AsyncMock()) as extraer,
+        ):
+            self.assertEqual(await scraper.scrape_grupo(page, expected, "junior", "regular", "grupo-a"), [])
+        page.goto.assert_awaited_once()
+        extraer.assert_not_awaited()
 
 
 class ResultPipelineTests(unittest.IsolatedAsyncioTestCase):

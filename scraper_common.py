@@ -10,6 +10,8 @@ import re
 import unicodedata
 from datetime import datetime
 
+from scraper_config import limites_temporada
+
 
 def slugify(text: str) -> str:
     text = unicodedata.normalize("NFD", text or "")
@@ -24,6 +26,25 @@ def fecha_key(fecha: str) -> str:
     if len(parts) == 3:
         return f"{parts[0].zfill(2)}{parts[1].zfill(2)}{parts[2]}"
     return (fecha or "").replace("/", "")
+
+
+def marcador_confirmado(partido: dict) -> bool:
+    """Un 0–0 sólo es definitivo si la FAB declara el cierre en la misma fila."""
+    local, visitante = partido.get("marcador_local"), partido.get("marcador_visitante")
+    return bool(partido.get("es_resultado")
+                and all(type(valor) is int and 0 <= valor <= 999 for valor in (local, visitante))
+                and (local or visitante or partido.get("finalizado_explicito")))
+
+
+def jornada_compatible(candidato: dict, fila: dict) -> bool:
+    a, b = candidato.get("jornada"), fila.get("jornada")
+    if not a or not b:
+        return True
+    patron = r"\bjornada\s*(?:n[º°o.]?\s*)?(\d{1,3})\b"
+    numeros = [re.search(patron, texto, re.I) for texto in (a, b)]
+    if all(numeros):
+        return int(numeros[0][1]) == int(numeros[1][1])
+    return slugify(a) == slugify(b)
 
 
 def legacy_fecha_key(fecha: str) -> str:
@@ -84,11 +105,7 @@ def build_stable_match_key(
 
 def competition_storage_slug(base_slug: str, season: str) -> str:
     """Identidad de una competición por temporada, sin reutilizar la histórica."""
-    if not re.fullmatch(r"\d{4}-\d{4}", season):
-        raise ValueError("season debe tener formato YYYY-YYYY")
-    start, end = map(int, season.split("-"))
-    if end != start + 1:
-        raise ValueError("season debe abarcar dos años consecutivos")
+    limites_temporada(season)
     return f"{slugify(base_slug)}-{season}"
 
 
