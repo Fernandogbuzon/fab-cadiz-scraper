@@ -77,7 +77,7 @@ El workflow `3-marcadores-club.yml` consulta los partidos pendientes de la tempo
 en la copia de CLUB. Funciona incluso cuando CENTRAL está restringida y también
 recupera marcadores que la FAB publica tarde. Requiere el secreto dedicado
 `FAB_MARCADORES_TOKEN` para leer candidatos y entregar marcadores en
-`https://adesa80.com/api/jobs/marcadores-fab`. Sólo prepara Chromium si hay candidatos.
+`https://adesa80.com/api/jobs/marcadores-fab`. El precheck entrega los candidatos al trabajador en un archivo temporal privado de esa ejecución. Si falta un resultado en la ficha, Playwright abre el Chrome que incluye el runner.
 
 La [ficha oficial de ADESA 80](https://www.andaluzabaloncesto.org/cadiz/resultados-club-196/adesa-80)
 reúne los calendarios del club en una sola página. Si un partido sigue sin
