@@ -114,8 +114,12 @@ class FetchContextTests(unittest.TestCase):
             "(fecha_iso.gte.2026-03-28,fecha_iso.lte.2026-03-30)",
         )
 
-    def test_filters_season_local_dates_team_and_retry_keys(self):
-        matches = [{"match_key": "season-a"}, {"match_key": "season-b"}]
+    def test_filters_season_local_dates_team_and_only_requests_retries_for_valid_kickoffs(self):
+        matches = [
+            {"match_key": "season-a", "fecha": "16/10/2026", "hora": "18:00"},
+            {"match_key": "sin-hora", "fecha": "16/10/2026", "hora": ""},
+            {"match_key": "season-b", "fecha": "16/10/2026", "hora": "19:30"},
+        ]
         retry_rows = [{"match_key": "season-b", "intento": 2, "ultimo": NOW.isoformat()}]
         with patch.object(precheck, "rest_rows", side_effect=[matches, retry_rows]) as read:
             found, retries = precheck.fetch_context(CONFIG, NOW)
@@ -134,6 +138,14 @@ class FetchContextTests(unittest.TestCase):
             "match_key": 'in.("season-a","season-b")',
         }))
 
+    def test_returns_all_matches_without_reading_retries_when_no_kickoff_is_valid(self):
+        matches = [{"match_key": str(i), "fecha": "16/10/2026", "hora": hora}
+                   for i, hora in enumerate(("", None, "25:00"))]
+        with patch.object(precheck, "rest_rows", return_value=matches) as read:
+            self.assertEqual(precheck.fetch_context(CONFIG, NOW), (matches, {}))
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args[0], "matches")
+
     def test_watch_all_clubs_removes_team_filter_and_skips_retries_when_empty(self):
         with patch.object(precheck, "rest_rows", return_value=[]) as read:
             self.assertEqual(precheck.fetch_context({**CONFIG, "watch_all_clubs": True}, NOW), ([], {}))
@@ -142,7 +154,7 @@ class FetchContextTests(unittest.TestCase):
 
     def test_retry_requests_are_bounded_and_deduplicate_match_keys(self):
         keys = [f"match-{index:02d}" for index in range(21)]
-        matches = [{"match_key": key} for key in keys + [keys[0]]]
+        matches = [{"match_key": key, "fecha": "16/10/2026", "hora": "18:00"} for key in keys + [keys[0]]]
         with patch.object(precheck, "rest_rows", side_effect=[matches, [], []]) as read:
             precheck.fetch_context(CONFIG, NOW)
         self.assertEqual(read.call_count, 3)
