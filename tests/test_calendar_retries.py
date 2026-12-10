@@ -24,7 +24,8 @@ class CalendarQuery:
         self.columns = columns
         return self
 
-    def delete(self):
+    def delete(self, *, returning="representation"):
+        self.returning = returning
         self.deleted = True
         return self
 
@@ -261,6 +262,33 @@ class CalendarRetryTests(unittest.TestCase):
         self.assertEqual(query.columns, "content_hash")
         self.assertEqual(query.filters, [("entity_type", "group"), ("entity_id", "group-id")])
         self.assertEqual(query.limit_value, 1)
+
+    def test_calendar_cleanup_does_not_return_deleted_rows(self):
+        match = self.make_match()
+        previous = self.previous(match)
+        obsolete = self.previous(self.make_match("CB Retirado"), state="proximo")
+        db = CalendarDatabase([previous, obsolete])
+        self.save(db, [match], standings={"clasificacion": [{"equipo": "ADESA 80"}]})
+        self.assertEqual(
+            [(q.table, q.returning, q.filters, q.keys) for q in db.queries if q.deleted],
+            [
+                ("scraper_retries", "minimal", [], [previous["match_key"]]),
+                ("matches", "minimal", [("group_id", "group-id")], [obsolete["match_key"]]),
+                ("standings", "minimal", [("group_id", "group-id")], ["ADESA 80"]),
+            ],
+        )
+
+    def test_finished_run_updates_the_id_returned_at_start_without_reading_it_back(self):
+        db = MagicMock()
+        runs = db.table.return_value
+        runs.insert.return_value.execute.return_value.data = [{"id": "run-id"}]
+        with patch.object(calendar, "get_supabase", return_value=db):
+            run_id = calendar._run_comenzar()
+            calendar._run_finalizar(run_id, "completed", 2, 1, 0, 3, [])
+        self.assertEqual(run_id, "run-id")
+        self.assertEqual(runs.update.call_args.kwargs, {"returning": "minimal"})
+        runs.update.return_value.eq.assert_called_once_with("id", "run-id")
+        runs.update.return_value.eq.return_value.execute.assert_called_once_with()
 
     def test_hash_stamps_after_standings_and_all_other_writes(self):
         match = self.make_match()

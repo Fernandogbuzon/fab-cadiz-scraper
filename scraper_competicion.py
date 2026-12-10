@@ -532,7 +532,7 @@ def _run_finalizar(run_id: Optional[str], status: str, comps: int,
             "matches_upserted": matches_upserted,
             "errors": errors,
             "finished_at": datetime.now(timezone.utc).isoformat(),
-        }).eq("id", run_id).execute()
+        }, returning="minimal").eq("id", run_id).execute()
     except Exception as e:
         logger.warning(f"  ⚠️ No se pudo actualizar scraper_run: {e}")
 
@@ -817,7 +817,7 @@ def guardar_supabase(
         # y no perdemos la evidencia del horario anterior para reiniciar consultas.
         changed_keys = sorted(horarios_cambiados)
         for i in range(0, len(changed_keys), 50):
-            sb.table("scraper_retries").delete().in_("match_key", changed_keys[i:i + 50]).execute()
+            sb.table("scraper_retries").delete(returning="minimal").in_("match_key", changed_keys[i:i + 50]).execute()
         try:
             _upsert_matches_batch(sb, matches_to_upsert)
             logger.info(f"      🗄️  Supabase: {len(matches_to_upsert)} partidos")
@@ -835,7 +835,7 @@ def guardar_supabase(
             stale_list = list(stale_keys)
             for i in range(0, len(stale_list), 50):
                 batch = stale_list[i:i+50]
-                sb.table("matches").delete().eq("group_id", group_id).in_("match_key", batch).execute()
+                sb.table("matches").delete(returning="minimal").eq("group_id", group_id).in_("match_key", batch).execute()
             logger.info(f"      🗄️  Supabase: eliminados {len(stale_keys)} partidos obsoletos {list(stale_keys)[:3]}")
     except Exception as e:
         logger.error(f"      ❌ Supabase cleanup matches: {e}")
@@ -866,7 +866,7 @@ def guardar_supabase(
             sb.table("standings").upsert(standings_rows, on_conflict="group_id,equipo", returning="minimal").execute()
             equipos_actuales = [r["equipo"] for r in standings_rows]
             if equipos_actuales:
-                sb.table("standings").delete().eq("group_id", group_id).not_.in_(
+                sb.table("standings").delete(returning="minimal").eq("group_id", group_id).not_.in_(
                     "equipo", equipos_actuales
                 ).execute()
             logger.info(f"      🗄️  Supabase: {len(standings_rows)} clasificaciones (upsert)")

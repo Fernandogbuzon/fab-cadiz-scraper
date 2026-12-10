@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from agenda_club import AgendaClub
 import marcadores_club as club
@@ -55,6 +55,98 @@ class Agenda(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(AgendaClub(self.ruta).activos(ahora))
         self.agenda.pendientes_rapidos([antiguo, sin_hora], ahora, lista_completa=True)
         self.assertFalse(AgendaClub(self.ruta).activos(ahora))
+
+    def entorno_reanudacion(self, hasta):
+        carpeta = self.ruta.parent
+        pausa = carpeta / "pausa.json"
+        pausa.write_text(json.dumps({"hasta": hasta.isoformat()}))
+        return {"FAB_RITMO_CLUB": "rapido", "FAB_ESTADO_CLUB": str(self.ruta), "FAB_PAUSA_ARCHIVO": str(pausa),
+                "GITHUB_OUTPUT": str(carpeta / "salida"), "RUNNER_TEMP": str(carpeta), "FAB_PENDIENTES_ARCHIVO": ""}
+
+    async def test_tras_la_pausa_el_rapido_usa_el_snapshot_completo_y_una_sola_ficha(self):
+        ahora = INICIO + timedelta(hours=2)
+        env = self.entorno_reanudacion(ahora)
+        # La agenda antigua carece de pausa_atendida y la denegación previa deshabilitó la ficha.
+        self.ruta.write_text(json.dumps({"leida": 0, "ficha_ok": 0, "inicios": []}))
+        (self.ruta.parent / "team_config.json").write_text(json.dumps(CONFIG))
+        antiguo = {**PARTIDO, "fecha": "09/12/2026", "hora": ""}
+        reciente = {**PARTIDO, "id": "p2", "competicion": antiguo["competicion"], "grupo": "B", "group_id": "g2"}
+        partidos = [antiguo, reciente]
+        with patch.dict(os.environ, env), patch.object(club, "utc_now", return_value=ahora), \
+                patch.object(club, "api_club", side_effect=[{"partidos": partidos}, {"inicios": [INICIO.isoformat()]}]) as api:
+            await club.main(comprobar=True)
+            self.assertEqual(api.call_args_list, [call(), call(agenda=True)])
+        salida = dict(linea.split("=", 1) for linea in Path(env["GITHUB_OUTPUT"]).read_text().splitlines())
+        self.assertEqual((salida["ritmo"], salida["pendientes"]), ("reanudar", "true"))
+        archivo = self.ruta.parent / salida["archivo"]
+        self.assertEqual(json.loads(archivo.read_text()), partidos)
+        clave = ("1", "copa", "cadete", "regular", "a")
+        fila = {**antiguo, "es_resultado": True, "marcador_local": 67, "marcador_visitante": 61}
+        with patch.dict(os.environ, {**env, "FAB_RITMO_CLUB": salida["ritmo"], "FAB_PENDIENTES_ARCHIVO": archivo.name}), \
+                patch.object(club, "utc_now", return_value=ahora), \
+                patch.object(club, "__file__", str(self.ruta.parent / "marcadores_club.py")), \
+                patch.object(club, "leer_ficha_club", return_value={clave: [fila]}) as ficha, \
+                patch.object(club, "abrir_navegador", new_callable=AsyncMock) as navegador, \
+                patch.object(club, "api_club", return_value={"guardados": 1}) as api:
+            await club.main()
+            ficha.assert_called_once()
+            navegador.assert_not_awaited()
+            api.assert_called_once()
+            publicado = api.call_args.args[0]["resultados"]
+            self.assertEqual([(r["id"], r["marcador_local"], r["marcador_visitante"]) for r in publicado],
+                             [("p1", 67, 61)])
+        self.assertFalse(archivo.exists())
+        self.assertTrue(AgendaClub(self.ruta).activos(ahora))
+
+    async def test_sin_pendientes_un_vencimiento_se_consume_una_vez_aunque_antes_hubiera_ventana(self):
+        self.preparar()
+        ahora = INICIO + timedelta(hours=2)
+        env = self.entorno_reanudacion(ahora)
+        with patch.dict(os.environ, env), patch.object(club, "utc_now", return_value=ahora), \
+                patch.object(club, "api_club", return_value={"partidos": []}) as api, \
+                patch.object(club, "leer_ficha_club") as ficha:
+            await club.main(comprobar=True)
+            await club.main(comprobar=True)
+            api.assert_called_once_with()
+            ficha.assert_not_called()
+        self.assertFalse(AgendaClub(self.ruta).activos(ahora))
+        self.assertEqual(Path(env["GITHUB_OUTPUT"]).read_text().splitlines(), ["pendientes=false"] * 2)
+
+    async def test_error_de_club_se_reintenta_en_el_general_no_en_cada_tick_rapido(self):
+        self.preparar()
+        hasta = INICIO + timedelta(hours=2)
+        env = self.entorno_reanudacion(hasta)
+        with patch.dict(os.environ, env), patch.object(club, "utc_now", return_value=hasta), \
+                patch.object(club, "api_club", side_effect=[OSError("CLUB no disponible"),
+                                                         {"partidos": []}, {"inicios": []}]) as api:
+            with self.assertRaisesRegex(OSError, "no disponible"):
+                await club.main(comprobar=True)
+            await club.main(comprobar=True)
+            self.assertEqual(api.call_args_list, [call()])
+            with patch.dict(os.environ, {"FAB_RITMO_CLUB": "general"}):
+                await club.main(comprobar=True)
+            self.assertEqual(api.call_args_list, [call(), call(), call(agenda=True)])
+
+    async def test_general_atiende_el_vencimiento_y_una_segunda_pausa_respeta_su_propia_fecha(self):
+        ahora = INICIO + timedelta(hours=2)
+        env = self.entorno_reanudacion(ahora)
+        with patch.dict(os.environ, env), patch.object(club, "utc_now", return_value=ahora), \
+                patch.object(club, "api_club", side_effect=[{"partidos": [PARTIDO]}, {"inicios": []}]) as api:
+            with patch.dict(os.environ, {"FAB_RITMO_CLUB": "general"}):
+                await club.main(comprobar=True)
+            self.assertIn("ritmo=general", Path(env["GITHUB_OUTPUT"]).read_text().splitlines())
+            await club.main(comprobar=True)
+            self.assertEqual(api.call_count, 2)
+        siguiente = ahora + timedelta(minutes=45)
+        env = self.entorno_reanudacion(siguiente)
+        with patch.dict(os.environ, env), patch.object(club, "api_club", return_value={"partidos": []}) as api:
+            with patch.object(club, "utc_now", return_value=siguiente - timedelta(microseconds=1)):
+                await club.main(comprobar=True)
+                api.assert_not_called()
+            with patch.object(club, "utc_now", return_value=siguiente):
+                await club.main(comprobar=True)
+                await club.main(comprobar=True)
+                api.assert_called_once_with()
 
     async def test_un_tick_sin_ventana_no_consulta_club_ni_fab(self):
         self.agenda.actualizar({"inicios": [INICIO.isoformat()]}, INICIO)
