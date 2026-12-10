@@ -1,6 +1,5 @@
 import json
 import os
-import tempfile
 from pathlib import Path
 from stat import S_IMODE
 from tempfile import TemporaryDirectory
@@ -259,17 +258,19 @@ class Recuperacion(unittest.IsolatedAsyncioTestCase):
     async def test_curso_historico_del_precheck_se_conserva_en_la_recuperacion(self, _config):
         temporada = "2024-2025"
         candidato = {**PARTIDO, "temporada": temporada, "fecha": "29/11/2024"}
-        with tempfile.TemporaryDirectory() as temp:
+        with TemporaryDirectory() as temp:
             salida = Path(temp, "outputs")
-            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(salida)}), \
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(salida), "RUNNER_TEMP": temp, "FAB_PENDIENTES_ARCHIVO": ""}), \
                     patch.object(club, "api_club", return_value={"partidos": [candidato]}) as api, \
                     patch.object(club, "recuperar", new_callable=AsyncMock, return_value=[]) as recuperar:
                 await club.main(comprobar=True, temporada=temporada)
                 recuperar.assert_not_awaited()
                 opciones = dict(linea.split("=") for linea in salida.read_text().splitlines())
-                self.assertEqual(opciones, {"pendientes": "true", "temporada": temporada})
+                self.assertEqual(opciones["pendientes"], "true")
+                self.assertEqual(opciones["temporada"], temporada)
+                os.environ["FAB_PENDIENTES_ARCHIVO"] = opciones["archivo"]
                 await club.main(temporada=opciones["temporada"])
-                self.assertEqual([llamada.kwargs for llamada in api.call_args_list], [{"temporada": temporada}] * 2)
+                api.assert_called_once_with(temporada=temporada)
                 self.assertEqual(recuperar.await_args.args[:2], ([candidato], {**CONFIG, "season": temporada}))
 
     async def test_temporada_manual_invalida_se_rechaza_antes_de_consultar(self):
