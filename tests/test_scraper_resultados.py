@@ -260,6 +260,17 @@ class ResultWriteTests(unittest.TestCase):
             self.assertEqual(scraper.actualizar_supabase_resultados([web_match()], group_id="group-a"), set())
         self.assertEqual(db.operations, [])
 
+    def test_solo_publica_ceros_con_cierre_y_tanteos_definitivos(self):
+        cero = {**web_match(True), "marcador_local": 0, "marcador_visitante": 0}
+        db = MemorySupabase({"matches": [self.pending_db_row()]})
+        with patch.object(scraper, "get_supabase", return_value=db):
+            for fila in (cero, {**cero, "finalizado_explicito": True, "estado": "suspendido"},
+                         {**web_match(True), "estado": "Provisional"}, {**web_match(True), "marcador_local": True}):
+                self.assertEqual(scraper.actualizar_supabase_resultados([fila], group_id="group-a"), set())
+            self.assertEqual(db.operations, [])
+            self.assertEqual(scraper.actualizar_supabase_resultados([{**cero, "finalizado_explicito": True}],
+                                                                   group_id="group-a"), {"match-a"})
+
     def test_result_upsert_preserves_required_insert_fields_before_on_conflict(self):
         original = self.pending_db_row()
         db = MemorySupabase({"matches": [original]}, strict_matches=True)
@@ -310,7 +321,11 @@ class ResultDropdownTests(unittest.IsolatedAsyncioTestCase):
         page = MagicMock(url=actual)
         async def navegar(url, **kwargs):
             page.url = url
+            return MagicMock(status=200, url=url, headers={})
         page.goto = AsyncMock(side_effect=navegar)
+        page.wait_for_load_state = AsyncMock()
+        page.title = AsyncMock(return_value="Competición")
+        page.locator.return_value.count = AsyncMock(return_value=0)
         opts = [[{"text": "Júnior", "value": "1"}], [{"text": "Final", "value": "2"}]]
         with (
             patch.object(scraper, "esperar_pagina", AsyncMock(return_value=True)),
@@ -364,6 +379,24 @@ class ResultPipelineTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(mocks._run_finalizar.call_args.args[3], 0)
                     mocks.browser.close.assert_awaited_once()
                     mocks.pw.stop.assert_awaited_once()
+
+    async def test_denegacion_detiene_todos_los_grupos_y_no_publica_resultados(self):
+        with self.pipeline(source_error=scraper.FuenteRestringida("HTTP 429", "7200")) as mocks, \
+                patch.object(scraper, "registrar_restriccion") as registrar:
+            primero = due_match()
+            otro = {**primero, "pid": "match-b", "grupo_carpeta": "B"}
+            mocks.buscar_partidos_pendientes.return_value = [primero, otro]
+            with self.assertRaisesRegex(scraper.FuenteRestringida, "429"):
+                await scraper.actualizar_resultados()
+            mocks.scrape_grupo.assert_awaited_once()
+            mocks.scrape_otros_grupos_en_fase.assert_not_awaited()
+            mocks.actualizar_supabase_resultados.assert_not_called()
+            mocks.marcar_supabase_estado.assert_not_called()
+            registrar.assert_called_once_with("7200")
+            estado, resueltos = mocks.guardar_intentos.call_args.args
+            self.assertEqual(resueltos, set())
+            self.assertEqual([estado[p["pid"]]["intentos"] for p in (primero, otro)], [2, 2])
+            self.assertEqual(mocks._run_finalizar.call_args.args[1], "failed")
 
     async def test_successful_source_without_score_consumes_one_attempt(self):
         with self.pipeline(source=[web_match()]) as mocks:

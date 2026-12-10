@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: scraper-escritura
@@ -24,6 +25,7 @@ jobs:
       scraping: ${{ steps.scraping.outcome }}
     env:
       TZ: Europe/Madrid
+      FAB_PAUSA_ARCHIVO: .fab-pausa.json
       SCRAPER_PENDING_FILE: .scraper-pending.json
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
@@ -31,8 +33,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Comprobar la pausa de la FAB
+        id: pausa
+        uses: ./.github/actions/pausa-fab
+        with:
+          operacion: comprobar
+
       - name: Comprobar partidos pendientes
         id: check
+        if: steps.pausa.outputs.permitido == 'true'
         env:
           CENTRAL_SUPABASE_URL: ${{ secrets.CENTRAL_SUPABASE_URL }}
           CENTRAL_SUPABASE_SERVICE_KEY: ${{ secrets.CENTRAL_SUPABASE_SERVICE_KEY }}
@@ -68,6 +77,12 @@ jobs:
           set -o pipefail
           xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" \
             python scraper_resultados.py 2>&1 | tee resultados.log
+
+      - name: Conservar la pausa solicitada por la FAB
+        if: always() && env.FAB_PAUSA_NUEVA == 'true'
+        uses: ./.github/actions/pausa-fab
+        with:
+          operacion: guardar
 
       - name: Resumen
         if: always()

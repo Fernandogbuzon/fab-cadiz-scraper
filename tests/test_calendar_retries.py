@@ -345,6 +345,22 @@ class CalendarRetryTests(unittest.TestCase):
         self.assertEqual(len(db.written), 1)
         self.assertEqual(len(clasificar.call_args.args[0]), 1)
 
+    def test_un_provisional_no_se_publica_ni_puntua_y_se_detecta_el_cierre_posterior(self):
+        for ml, mv, estado in ((0, 0, ""), (60, 42, "En curso")):
+            with self.subTest(ml=ml, mv=mv):
+                pendiente = {**self.make_match(), "marcador_local": ml, "marcador_visitante": mv,
+                             "es_resultado": True, "estado": estado}
+                final = {**pendiente, "estado": "finalizado", "finalizado_explicito": True}
+                db = CalendarDatabase([])
+                self.save(db, [pendiente])
+                self.assertEqual((db.written[0]["marcador_local"], db.written[0]["marcador_visitante"],
+                                  db.written[0]["es_resultado"], db.written[0]["estado"]), (None, None, False, "proximo"))
+                self.assertEqual(calendar.calcular_clasificacion([pendiente], "Junior", "Regular", "A")["clasificacion"], [])
+                self.assertNotEqual(calendar._hash_partidos([pendiente]), calendar._hash_partidos([final]))
+                self.save(db, [final])
+                self.assertEqual((db.written[0]["marcador_local"], db.written[0]["marcador_visitante"],
+                                  db.written[0]["es_resultado"], db.written[0]["estado"]), (ml, mv, True, "finalizado"))
+
     def test_hash_comparison_is_read_only_and_scoped_to_the_group(self):
         database = CalendarDatabase([])
         database.stored_hash = "previous-hash"
@@ -393,6 +409,7 @@ class CalendarFailureTests(unittest.IsolatedAsyncioTestCase):
             return [{"text": nombre, "value": nombre} for nombre in nombres]
         errores = []
         with (
+            patch.object(calendar, "abrir_pagina", AsyncMock()),
             patch.object(calendar, "esperar_pagina", AsyncMock(return_value=True)),
             patch.object(calendar, "esperar_dropdown_con_opciones", AsyncMock()),
             patch.object(calendar, "pausa", AsyncMock()),
@@ -463,9 +480,32 @@ class CalendarFailureTests(unittest.IsolatedAsyncioTestCase):
         browser.close.assert_awaited_once()
         playwright.stop.assert_awaited_once()
 
+    async def test_denegacion_de_la_primera_competicion_detiene_el_calendario(self):
+        urls = ["https://fab.test/delegacion-competicion-1/a", "https://fab.test/delegacion-competicion-2/b"]
+        for paralelo in (False, True):
+            with (
+                self.subTest(paralelo=paralelo),
+                patch.object(calendar, "COMPETITIONS_FROM_DB", False),
+                patch.object(calendar, "COMPETICIONES", urls),
+                patch.object(calendar, "_run_comenzar"),
+                patch.object(calendar, "_run_finalizar") as finalizar,
+                patch.object(calendar, "registrar_restriccion") as registrar,
+                patch.object(calendar, "crear_browser", AsyncMock(return_value=(AsyncMock(), AsyncMock(), None, None))),
+                patch.object(calendar, "resolver_urls_actuales", AsyncMock(return_value=urls)),
+                patch.object(calendar, "scrape_una_competicion", AsyncMock(side_effect=calendar.FuenteRestringida("HTTP 403"))) as leer,
+                patch.object(calendar, "guardar_supabase") as guardar,
+                self.assertRaises(calendar.FuenteRestringida),
+            ):
+                await calendar.scrape_todas(parallel=paralelo)
+            self.assertEqual([llamada.args[1] for llamada in leer.await_args_list], [urls[0]])
+            guardar.assert_not_called()
+            registrar.assert_called_once_with(None)
+            self.assertEqual(finalizar.call_args.args[1], "failed")
+
     async def test_initial_page_load_failure_raises_instead_of_empty_success(self):
         page = SimpleNamespace(goto=AsyncMock(), url="https://example.test/competition")
         with patch.object(calendar, "logger"), \
+             patch.object(calendar, "abrir_pagina", AsyncMock()), \
              patch.object(calendar, "esperar_pagina", new=AsyncMock(return_value=False)):
             with self.assertRaisesRegex(RuntimeError, "No se pudo cargar"):
                 await calendar.scrape_una_competicion(page, page.url)
@@ -473,6 +513,7 @@ class CalendarFailureTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_categories_raises_instead_of_empty_success(self):
         page = SimpleNamespace(goto=AsyncMock(), url="https://example.test/competition")
         with patch.object(calendar, "logger"), \
+             patch.object(calendar, "abrir_pagina", AsyncMock()), \
              patch.object(calendar, "esperar_pagina", new=AsyncMock(return_value=True)), \
              patch.object(calendar, "esperar_dropdown_con_opciones", new=AsyncMock()), \
              patch.object(calendar, "pausa", new=AsyncMock()), \

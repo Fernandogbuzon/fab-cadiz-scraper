@@ -28,12 +28,32 @@ def fecha_key(fecha: str) -> str:
     return (fecha or "").replace("/", "")
 
 
+def _etiqueta_estado(texto: str) -> str:
+    texto = re.sub(r"[\s_-]+", " ", texto.strip().casefold())
+    return re.sub(r"^estado(?: del partido)?(?:\s*:\s*|\s+)", "", texto)
+
+
+def sin_resultado_definitivo(estados) -> bool:
+    patron = (r"^(?:(?:partido|encuentro|resultado|marcador)\s+)?"
+              r"(?:cancelad[oa]|aplazad[oa]|suspendid[oa]|en juego|en curso|en directo|"
+              r"en vivo|descanso|provisional|parcial|sin finalizar|no finalizado|pendiente|"
+              r"programad[oa]|pr[oó]xim[oa])\b")
+    return any(re.match(patron, _etiqueta_estado(estado)) for estado in estados)
+
+
 def marcador_confirmado(partido: dict) -> bool:
     """Un 0–0 sólo es definitivo si la FAB declara el cierre en la misma fila."""
     local, visitante = partido.get("marcador_local"), partido.get("marcador_visitante")
-    return bool(partido.get("es_resultado")
+    return bool(partido.get("es_resultado") is True
                 and all(type(valor) is int and 0 <= valor <= 999 for valor in (local, visitante))
-                and (local or visitante or partido.get("finalizado_explicito")))
+                and not sin_resultado_definitivo([partido.get("estado") or ""])
+                and (local or visitante or partido.get("finalizado_explicito") is True))
+
+
+def con_marcador_validado(partido: dict) -> dict:
+    if marcador_confirmado(partido):
+        return partido
+    return {**partido, "es_resultado": False, "marcador_local": None, "marcador_visitante": None}
 
 
 def jornada_compatible(candidato: dict, fila: dict) -> bool:
@@ -136,7 +156,7 @@ def parse_fecha_hora(fecha: str, hora: str = "") -> datetime:
 
 async def extraer_partidos_pagina(page) -> list[dict]:
     """Extrae todos los partidos del calendario visible."""
-    return await page.evaluate("""
+    partidos = await page.evaluate("""
         () => {
             const resultados = [];
 
@@ -187,20 +207,18 @@ async def extraer_partidos_pagina(page) -> list[dict]:
 
                     if ((ml === null) !== (mv === null)) throw new Error('Marcador incompleto en el calendario FAB');
 
-                    // Un eventual 0–0 sólo acredita el cierre si la fila también lo declara.
-                    const cierre = ml === 0 && mv === 0 && [fila, ...fila.querySelectorAll(
-                        '[data-estado], [aria-label], [title], .estado'
-                    )].some(el => [
+                    const estados = [fila, ...fila.querySelectorAll('[data-estado], [aria-label], [title], [class]')].flatMap(el => [
                         el.getAttribute('data-estado'), el.getAttribute('aria-label'), el.getAttribute('title'),
-                        el.matches('.estado') ? el.textContent : null,
-                    ].some(texto => /^(?:partido finalizado|finalizado|resultado final)$/i.test((texto || '').trim())));
+                        el.matches('.estado, .estado-partido, .estado_partido') ? el.textContent : null, ...el.classList,
+                    ]).filter(Boolean);
+                    for (const celda of Array.from(c).slice(6)) estados.push(celda.textContent);
                     resultados.push({
                         local, visitante,
                         marcador_local: ml, marcador_visitante: mv,
                         fecha, hora, pabellon,
                         es_resultado: ml !== null && mv !== null,
                         jornada: jornadaText,
-                        ...(cierre ? {finalizado_explicito: true} : {}),
+                        estados,
                     });
                 });
             });
@@ -208,3 +226,12 @@ async def extraer_partidos_pagina(page) -> list[dict]:
             return resultados;
         }
     """)
+    for partido in partidos:
+        estados = partido.pop("estados")
+        if sin_resultado_definitivo(estados):
+            partido["es_resultado"] = False
+        elif partido["marcador_local"] == partido["marcador_visitante"] == 0 and any(
+            _etiqueta_estado(e) in {"finalizado", "partido finalizado", "resultado final"} for e in estados
+        ):
+            partido["finalizado_explicito"] = True
+    return [con_marcador_validado(p) for p in partidos]
