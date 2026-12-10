@@ -232,3 +232,37 @@ proceden de su propia publicación federativa.
 ```sh
 python scripts/aplicar_ficha_sqlite.py archivo-local/temporadas.sqlite ficha-recortada.html
 ```
+
+### Confirmar marcadores en Cloudflare D1
+
+La base dedicada del scraper se llama `fab-cadiz-resultados`. Antes de activar la
+escritura, importa las siete tablas y coteja la exportación remota con el manifiesto
+de CENTRAL y las claves de los partidos. La escritura trabaja sobre encuentros
+existentes y conserva sus UUID.
+
+En GitHub Actions configura las variables `FAB_D1_ACCOUNT_ID` y `FAB_D1_DATABASE_ID`
+para esa base y el secreto `FAB_D1_API_TOKEN` con permiso D1 Edit en la cuenta
+dedicada del scraper. El token sólo se entrega al paso que accede a D1. El primer
+despacho comprueba la ficha recortada y el segundo confirma sus marcadores.
+
+```sh
+gh workflow run 4-ficha-guardada.yml --ref main -f destino=d1-comprobar -F ficha_html=@ficha-recortada.html
+gh workflow run 4-ficha-guardada.yml --ref main -f destino=d1-confirmar -F ficha_html=@ficha-recortada.html
+```
+
+La comprobación cuenta los cambios previstos. Al confirmar, aplicar otra vez el
+mismo tanteo conserva el resultado. Si D1 carece de algún partido del fragmento,
+la confirmación se detiene antes de escribir. Una identidad ambigua, un acta
+distinta o un cambio de horario durante la confirmación requieren revisar el partido. El destino
+`club` mantiene la entrega habitual a ADESA.
+
+Activa la variable de repositorio `FAB_D1_MARCADORES` con valor `1` tras verificar
+la base remota. El recuperador de ADESA envía también a D1 los marcadores de la
+ficha oficial que acaba de confirmar en CLUB. Si la publicación en D1 falla,
+los recortes pendientes quedan en el artefacto de la ejecución y pueden
+reprocesarse con `destino=d1-confirmar`. Las confirmaciones obtenidas en los
+calendarios individuales de los grupos se entregan a CLUB. El calendario completo,
+las altas de partidos, las clasificaciones y los reintentos de CENTRAL siguen usando
+Supabase. Para cambiar el origen de la web quedan por migrar esas escrituras y
+conectar la sincronización de D1 con la copia de lectura de CLUB. Los datos de
+socios y las inscripciones pertenecen a la base del club.

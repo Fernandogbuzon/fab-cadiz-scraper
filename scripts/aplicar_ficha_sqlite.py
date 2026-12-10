@@ -42,6 +42,36 @@ def partidos_del_club(db, config):
     return partidos
 
 
+def validar_marcadores(lote, partidos, ahora):
+    """Comprueba alias, estado, tanteo y hora de cada partido vinculado a la ficha."""
+    omitidos = 0
+    nuevos = []
+    for resultado in lote:
+        p = partidos[resultado["id"]]
+        if not p["inscrito"]:
+            raise CopiaInvalida("El nombre del equipo no coincide con los inscritos del club en SQLite.")
+        estado = (p["estado"] or "").strip().lower()
+        previo = p["marcador_local"], p["marcador_visitante"]
+        nuevo = resultado["marcador_local"], resultado["marcador_visitante"]
+        if estado == "finalizado" and p["es_resultado"] == 1 and previo == nuevo:
+            omitidos += 1
+            continue
+        if estado not in ACTIVE_STATES or p["es_resultado"] != 0 or previo != (None, None):
+            raise CopiaInvalida("El encuentro ya tiene un marcador o su estado no permite confirmarlo.")
+        inicio = kickoff_at(p)
+        cierre = resultado["finalizado_explicito"]
+        if inicio:
+            demasiado_pronto = inicio > ahora or (not cierre and inicio > ahora - timedelta(hours=2))
+        else:
+            dia = fecha_iso(p["fecha"])
+            hoy = ahora.astimezone(MADRID).date().isoformat()
+            demasiado_pronto = not dia or dia > hoy or (dia == hoy and not cierre)
+        if demasiado_pronto:
+            raise CopiaInvalida("El horario del encuentro aún no permite confirmarlo.")
+        nuevos.append(resultado)
+    return nuevos, omitidos
+
+
 def aplicar(base, html, config, *, ahora=None):
     ahora = ahora or utc_now()
     with closing(sqlite3.connect(base.resolve().as_uri() + "?mode=rw", uri=True)) as db, db:
@@ -52,30 +82,8 @@ def aplicar(base, html, config, *, ahora=None):
         comprobar_copia(db)
         partidos = partidos_del_club(db, config)
         lote, omitidos = preparar_lote(html, partidos.values(), config, incluir_cierre=True)
-        nuevos = []
-        for resultado in lote:
-            p = partidos[resultado["id"]]
-            if not p["inscrito"]:
-                raise CopiaInvalida("El nombre del equipo no coincide con los inscritos del club en SQLite.")
-            estado = (p["estado"] or "").strip().lower()
-            previo = p["marcador_local"], p["marcador_visitante"]
-            nuevo = resultado["marcador_local"], resultado["marcador_visitante"]
-            if estado == "finalizado" and p["es_resultado"] == 1 and previo == nuevo:
-                omitidos += 1
-                continue
-            if estado not in ACTIVE_STATES or p["es_resultado"] != 0 or previo != (None, None):
-                raise CopiaInvalida("El encuentro ya tiene un marcador o su estado no permite confirmarlo.")
-            inicio = kickoff_at(p)
-            cierre = resultado["finalizado_explicito"]
-            if inicio:
-                demasiado_pronto = inicio > ahora or (not cierre and inicio > ahora - timedelta(hours=2))
-            else:
-                dia = fecha_iso(p["fecha"])
-                hoy = ahora.astimezone(MADRID).date().isoformat()
-                demasiado_pronto = not dia or dia > hoy or (dia == hoy and not cierre)
-            if demasiado_pronto:
-                raise CopiaInvalida("El horario del encuentro aún no permite confirmarlo.")
-            nuevos.append(resultado)
+        nuevos, repetidos = validar_marcadores(lote, partidos, ahora)
+        omitidos += repetidos
         for resultado in nuevos:
             cursor = db.execute("""
                 UPDATE matches SET marcador_local=:marcador_local, marcador_visitante=:marcador_visitante,

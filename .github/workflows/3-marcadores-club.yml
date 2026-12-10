@@ -20,7 +20,7 @@ concurrency:
 jobs:
   recuperar:
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: ${{ vars.FAB_D1_MARCADORES == '1' && 25 || 18 }}
     env:
       FAB_RITMO_CLUB: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '37 9,13,17,21 * * *') && 'general' || 'rapido' }}
       FAB_PAUSA_ARCHIVO: .fab-pausa.json
@@ -60,12 +60,14 @@ jobs:
         if: steps.comprobar.outputs.pendientes == 'true'
         run: python -m pip install 'playwright>=1.40.0' 'lxml>=5'
       - name: Confirmar marcadores desde la FAB
+        id: confirmar
         if: steps.comprobar.outputs.pendientes == 'true'
         env:
           FAB_RITMO_CLUB: ${{ steps.comprobar.outputs.ritmo }}
           FAB_PENDIENTES_ARCHIVO: ${{ steps.comprobar.outputs.archivo }}
           FAB_CANAL_NAVEGADOR: chrome
           FAB_MARCADORES_TOKEN: ${{ secrets.FAB_MARCADORES_TOKEN }}
+          FAB_D1_MARCADORES: ${{ vars.FAB_D1_MARCADORES }}
         run: python marcadores_club.py
       - name: Compartir la nueva pausa de acceso a la FAB
         if: always() && env.FAB_PAUSA_NUEVA == 'true'
@@ -81,3 +83,35 @@ jobs:
         with:
           path: .fab-agenda-club.json
           key: fab-agenda-club-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Publicar en D1 los marcadores confirmados desde la ficha
+        id: publicar_d1
+        if: >-
+          !cancelled() && vars.FAB_D1_MARCADORES == '1' && steps.pausa.outputs.permitido == 'true' &&
+          steps.confirmar.outputs.d1 != ''
+        timeout-minutes: 5
+        env:
+          PREPARACION: ${{ steps.confirmar.outputs.d1 }}
+          FAB_D1_ACCOUNT_ID: ${{ vars.FAB_D1_ACCOUNT_ID }}
+          FAB_D1_DATABASE_ID: ${{ vars.FAB_D1_DATABASE_ID }}
+          FAB_D1_API_TOKEN: ${{ secrets.FAB_D1_API_TOKEN }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          fallos=0
+          fragmentos=("$RUNNER_TEMP"/fab-d1-confirmados/*.html)
+          for fragmento in "${fragmentos[@]}"; do
+            if python scripts/aplicar_ficha_d1.py "$fragmento" --exigir-coincidencias; then
+              rm -- "$fragmento"
+            else
+              fallos=1
+            fi
+          done
+          [[ "$PREPARACION" == listo && ${#fragmentos[@]} -gt 0 && "$fallos" == 0 ]]
+      - name: Conservar fragmentos de D1 para reintento manual
+        if: ${{ !cancelled() && steps.publicar_d1.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fab-d1-pendientes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fab-d1-confirmados/*.html
+          if-no-files-found: warn
+          retention-days: 7
