@@ -151,7 +151,7 @@ def guardar_intentos(intentos: dict, resueltos: set[str] | None = None):
                 sb.table("scraper_retries").upsert(rows[i:i + 100], on_conflict="match_key", returning="minimal").execute()
             keys = sorted(eliminados)
             for i in range(0, len(keys), 50):
-                sb.table("scraper_retries").delete().in_("match_key", keys[i:i + 50]).execute()
+                sb.table("scraper_retries").delete(returning="minimal").in_("match_key", keys[i:i + 50]).execute()
             return
         except Exception as e:
             if os.environ.get("GITHUB_ACTIONS") == "true":
@@ -167,7 +167,7 @@ def resetear_intentos():
     sb = get_supabase()
     if sb:
         try:
-            sb.table("scraper_retries").delete().neq("match_key", "").execute()
+            sb.table("scraper_retries").delete(returning="minimal").neq("match_key", "").execute()
             logger.info("  🗄️  scraper_retries reseteado en DB")
         except Exception as e:
             logger.warning(f"  ⚠️ No se pudo resetear DB: {e}")
@@ -694,7 +694,7 @@ def marcar_supabase_estado(match_key: str, estado: str):
         sb.table("matches").update({
             "estado": estado,
             "updated_at": utc_now().isoformat(),
-        }).eq("match_key", match_key).execute()
+        }, returning="minimal").eq("match_key", match_key).execute()
     except Exception as e:
         logger.error(f"  Supabase marca estado error: {e}")
 
@@ -733,7 +733,7 @@ def _run_finalizar(run_id: Optional[str], status: str, grupos_scrapeados: int,
             "matches_upserted": matches_actualizados,
             "errors": errors,
             "finished_at": utc_now().isoformat(),
-        }).eq("id", run_id).execute()
+        }, returning="minimal").eq("id", run_id).execute()
     except Exception as e:
         logger.warning(f"  ⚠️ No se pudo actualizar scraper_run: {e}")
 

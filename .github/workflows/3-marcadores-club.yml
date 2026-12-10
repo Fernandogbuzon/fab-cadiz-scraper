@@ -62,6 +62,7 @@ jobs:
       - name: Confirmar marcadores desde la FAB
         if: steps.comprobar.outputs.pendientes == 'true'
         env:
+          FAB_RITMO_CLUB: ${{ steps.comprobar.outputs.ritmo }}
           FAB_PENDIENTES_ARCHIVO: ${{ steps.comprobar.outputs.archivo }}
           FAB_CANAL_NAVEGADOR: chrome
           FAB_MARCADORES_TOKEN: ${{ secrets.FAB_MARCADORES_TOKEN }}

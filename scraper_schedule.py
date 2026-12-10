@@ -112,6 +112,12 @@ def _deadline(first_due: datetime, cfg: dict) -> datetime:
     return first_due + timedelta(hours=_positive_number(cfg.get("retry_window_hours"), 24))
 
 
+def retry_window_overlaps(match: dict, cfg: dict, start: datetime, end: datetime) -> bool:
+    """Whether retry history can matter during the UTC interval [start, end)."""
+    first_due = _first_due(match, cfg)
+    return first_due is not None and first_due < end and start <= _deadline(first_due, cfg)
+
+
 def retry_due_at(match: dict, retry: dict | None, cfg: dict) -> datetime | None:
     """Return the next useful targeted query, or None when its budget is over.
 

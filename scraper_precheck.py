@@ -15,10 +15,11 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from scraper_schedule import MADRID, kickoff_at, parse_timestamp, pending_matches, utc_now
+from scraper_schedule import MADRID, parse_timestamp, pending_matches, retry_window_overlaps, utc_now
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PAGE_SIZE = 500
+SNAPSHOT_TTL = timedelta(minutes=15)
 MATCH_SELECT = (
     "match_key,fecha,hora,local,visitante,estado,es_resultado,group_id,competition_id,"
     "competitions!inner(season),"
@@ -86,6 +87,8 @@ def fetch_context(cfg: dict, now=None) -> tuple[list[dict], dict]:
     params = {
         "select": MATCH_SELECT,
         "es_resultado": "eq.false",
+        # A timed search needs H:MM. Untimed fixtures still go through the full calendar.
+        "hora": "like.*:*",
         "estado": "in.(proximo,en_curso,esperando_resultado)",
         "competitions.season": f"eq.{cfg['season']}",
         "and": f"(fecha_iso.gte.{(now - lookback).astimezone(MADRID).date().isoformat()},fecha_iso.lte.{local_now.date().isoformat()})",
@@ -97,7 +100,8 @@ def fetch_context(cfg: dict, now=None) -> tuple[list[dict], dict]:
     if not matches:
         return [], {}
     retries = {}
-    keys = sorted({match["match_key"] for match in matches if kickoff_at(match) is not None})
+    snapshot_end = now + SNAPSHOT_TTL
+    keys = sorted({match["match_key"] for match in matches if retry_window_overlaps(match, cfg, now, snapshot_end)})
     # Bound URL length; seasonal keys can be several hundred characters long.
     for index in range(0, len(keys), 20):
         quoted = [json.dumps(key, ensure_ascii=False) for key in keys[index:index + 20]]
@@ -114,7 +118,7 @@ def load_context(cfg: dict) -> tuple[list[dict], dict]:
     if snapshot_path and Path(snapshot_path).exists():
         snapshot = json.loads(Path(snapshot_path).read_text(encoding="utf-8"))
         created = parse_timestamp(snapshot.get("created_at"))
-        if created and timedelta(0) <= utc_now() - created < timedelta(minutes=15) and snapshot.get("config") == cfg:
+        if created and timedelta(0) <= utc_now() - created < SNAPSHOT_TTL and snapshot.get("config") == cfg:
             return snapshot["matches"], snapshot["retries"]
     return fetch_context(cfg)
 

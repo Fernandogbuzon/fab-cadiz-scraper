@@ -130,6 +130,7 @@ class FetchContextTests(unittest.TestCase):
         self.assertEqual(table, "matches")
         self.assertEqual(params["competitions.season"], "eq.2026-2027")
         self.assertEqual(params["es_resultado"], "eq.false")
+        self.assertEqual(params["hora"], "like.*:*")
         self.assertEqual(params["estado"], "in.(proximo,en_curso,esperando_resultado)")
         self.assertEqual(params["and"], "(fecha_iso.gte.2026-10-16,fecha_iso.lte.2026-10-17)")
         self.assertEqual(params["or"], "(local.ilike.*ADESA*,visitante.ilike.*ADESA*)")
@@ -145,6 +146,23 @@ class FetchContextTests(unittest.TestCase):
             self.assertEqual(precheck.fetch_context(CONFIG, NOW), (matches, {}))
         read.assert_called_once()
         self.assertEqual(read.call_args.args[0], "matches")
+
+    def test_expired_and_future_windows_skip_retry_read_and_keep_matches(self):
+        now = datetime(2026, 12, 12, 21, tzinfo=precheck.MADRID)
+        cfg = {**CONFIG, "match_duration_hours": 2, "retry_window_hours": 3}
+        matches = [
+            {"match_key": "expired", "fecha": "12/12/2026", "hora": "15:59:59"},
+            {"match_key": "after-snapshot", "fecha": "12/12/2026", "hora": "19:15"},
+        ]
+        with patch.object(precheck, "rest_rows", side_effect=[matches]) as read:
+            self.assertEqual(precheck.fetch_context(cfg, now), (matches, {}))
+        read.assert_called_once()
+
+        # The last instant of the configured retry window is still eligible.
+        matches[0]["hora"] = "16:00"
+        with patch.object(precheck, "rest_rows", side_effect=[matches, []]) as read:
+            precheck.fetch_context(cfg, now)
+        self.assertEqual(read.call_args.args[1]["match_key"], 'in.("expired")')
 
     def test_watch_all_clubs_removes_team_filter_and_skips_retries_when_empty(self):
         with patch.object(precheck, "rest_rows", return_value=[]) as read:
@@ -187,6 +205,30 @@ class SnapshotTests(unittest.TestCase):
         with patch.object(precheck, "utc_now", return_value=NOW), patch.object(precheck, "fetch_context") as fetch:
             self.assertEqual(precheck.load_context(dict(CONFIG)), (self.snapshot["matches"], self.snapshot["retries"]))
         fetch.assert_not_called()
+
+    def test_snapshot_keeps_retry_history_when_first_due_crosses_the_autumn_clock_change(self):
+        created = datetime(2026, 10, 25, 0, 55, tzinfo=timezone.utc)
+        first_due = datetime(2026, 10, 25, 1, 5, tzinfo=timezone.utc)
+        match = {"fecha": "25/10/2026", "local": "ADESA 80", "visitante": "CB Cádiz",
+                 "estado": "proximo", "es_resultado": False}
+        matches = [{**match, "match_key": key, "hora": hour}
+                   for key, hour in (("ready", "01:20"), ("soon", "02:05"), ("later", "03:00"))]
+        retry = {"match_key": "soon", "intento": 2, "ultimo": created.isoformat()}
+        (Path(self.directory.name) / "team_config.json").write_text(json.dumps(CONFIG), encoding="utf-8")
+        with patch.object(precheck, "utc_now", return_value=created), \
+                patch.object(precheck, "SCRIPT_DIR", Path(self.directory.name)), \
+                patch.object(precheck, "rest_rows", side_effect=[matches, [retry]]) as read, \
+                patch("sys.stdout", new_callable=io.StringIO):
+            precheck.main()
+        self.assertEqual(read.call_args.args[1]["match_key"], 'in.("ready","soon")')
+        with patch.object(precheck, "utc_now", return_value=first_due), \
+                patch.object(precheck, "fetch_context") as fetch:
+            found, retries = precheck.load_context(CONFIG)
+        fetch.assert_not_called()
+        self.assertEqual(found, matches)
+        self.assertEqual(retries["soon"], {"intentos": 2, "ultimo": created.isoformat()})
+        due = precheck.pending_matches(found, retries, CONFIG, first_due)
+        self.assertEqual([p["pid"] for p in due], ["ready", "soon"])
 
     def test_stale_future_or_different_config_refetches(self):
         variants = [

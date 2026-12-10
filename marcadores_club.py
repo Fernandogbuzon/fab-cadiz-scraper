@@ -16,7 +16,7 @@ from urllib.request import build_opener, HTTPRedirectHandler, Request
 
 from agenda_club import AgendaClub
 from fab_navegacion import FuenteRestringida, abrir_pagina, comprobar_acceso, comprobar_verificacion, enviar_postback
-from pausa_fab import registrar_restriccion
+from pausa_fab import leer_pausa, registrar_restriccion
 from scraper_common import es_equipo_del_club, extraer_partidos_pagina, fecha_iso, sin_resultado_definitivo, slugify
 from scraper_schedule import MADRID, utc_now
 
@@ -263,7 +263,7 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=
                 raise
             print(f"No se pudo leer la ficha del club. Se comprobarán los calendarios individuales. {error}")
         else:
-            if agenda is not None and not solo_ficha:
+            if agenda is not None:
                 agenda.ficha_disponible(utc_now())
     guardados = 0
     pendientes = {}
@@ -311,10 +311,19 @@ async def abrir_navegador(pw):
 
 
 async def main(comprobar=False):
-    rapido = os.environ.get("FAB_RITMO_CLUB") == "rapido"
+    ritmo = os.environ.get("FAB_RITMO_CLUB", "general")
     ruta_agenda = os.environ.get("FAB_ESTADO_CLUB")
     agenda = AgendaClub(ruta_agenda) if ruta_agenda else None
     ahora = utc_now()
+    ruta_pausa = os.environ.get("FAB_PAUSA_ARCHIVO")
+    hasta = leer_pausa(Path(ruta_pausa)) if ruta_pausa else None
+    if hasta and hasta > ahora:
+        print(f"Consulta aplazada hasta {hasta.isoformat()}.")
+        return
+    if comprobar and agenda and agenda.atender_pausa(hasta, ahora) and ritmo == "rapido":
+        ritmo = "reanudar"
+        print("Pausa de la FAB cumplida. Se comprobarán los pendientes de CLUB en una sola ficha.")
+    rapido = ritmo == "rapido"
     archivo = os.environ.get("FAB_PENDIENTES_ARCHIVO")
     if rapido and (agenda is None or not agenda.activos(ahora)):
         print("Sin encuentro en ventana rápida con agenda y acceso a la ficha comprobados.")
@@ -328,22 +337,24 @@ async def main(comprobar=False):
         finally:
             ruta.unlink(missing_ok=True)
     else:
-        if rapido and not comprobar:
+        if ritmo in ("rapido", "reanudar") and not comprobar:
             raise ValueError("La recuperación rápida necesita los pendientes de esta ejecución.")
-        if comprobar and agenda is not None and not rapido:
-            try:
-                agenda.actualizar(api_club(agenda=True), ahora)
-            except (OSError, ValueError) as error:
-                print(f"No se pudo renovar la agenda rápida. Continúa la recuperación general. {error}")
         partidos = api_club()["partidos"]
     if not isinstance(partidos, list):
         raise ValueError("Respuesta de CLUB sin lista de partidos")
+    if comprobar and agenda is not None and not rapido and (partidos or ritmo == "general"):
+        try:
+            agenda.actualizar(api_club(agenda=True), ahora)
+        except (OSError, ValueError) as error:
+            print(f"No se pudo renovar la agenda rápida. Se usarán los pendientes recibidos. {error}")
     if rapido and agenda is not None:
         partidos = agenda.pendientes_rapidos(partidos, ahora, lista_completa=comprobar)
     if comprobar:
         print(f"{len(partidos)} partidos pendientes en CLUB")
         if os.environ.get("GITHUB_OUTPUT"):
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as salida:
+                if partidos:
+                    salida.write(f"ritmo={ritmo}\n")
                 if partidos and os.environ.get("RUNNER_TEMP"):
                     # NamedTemporaryFile crea un archivo privado y único para esta ejecución.
                     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.environ["RUNNER_TEMP"],
@@ -371,7 +382,8 @@ async def main(comprobar=False):
             return await leer_grupo(pagina, *contexto)
 
         try:
-            errores = await recuperar(partidos, config, leer, api_club, solo_ficha=rapido, agenda=agenda)
+            errores = await recuperar(partidos, config, leer, api_club, solo_ficha=ritmo in ("rapido", "reanudar"),
+                                      agenda=None if rapido else agenda)
             for error in errores:
                 if isinstance(error, FuenteRestringida):
                     raise error

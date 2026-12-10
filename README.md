@@ -47,8 +47,10 @@ La primera consulta espera hasta **hora publicada + `match_duration_hours`**
 la fuente no proporciona confirmación de inicio real ni de duración efectiva.
 Los partidos sin fecha/hora válidas se recogen en los scrapeos generales.
 
-Se filtran la temporada actual, el club configurado y la ventana reciente antes
-de descargar filas. `watch_all_clubs` amplía el seguimiento a todos los clubes.
+El detector filtra en CENTRAL la temporada, el club, las fechas recientes y los
+horarios con formato de reloj antes de descargar filas. Sólo pide el historial de
+reintentos si el partido puede entrar en la ventana de consulta mientras siga
+vigente la lectura del detector. `watch_all_clubs` amplía el seguimiento a todos los clubes.
 La paginación evita perder partidos cuando la API limita el tamaño de la respuesta.
 
 Tras una lectura correcta sin resultado, CENTRAL espera diez minutos entre los
@@ -105,9 +107,15 @@ afecte sólo a ese partido.
 
 Una denegación de acceso al origen pausa los tres trabajos automáticos. Todos
 respetan la fecha o los segundos de `Retry-After` y esperan cuatro horas si
-la cabecera falta o es inválida. El turno rápido vuelve a habilitarse con una
-lectura correcta de la ficha en la recuperación general de CLUB tras un rechazo
-de su ficha. La subida manual de una ficha guardada sigue disponible.
+la cabecera falta o es inválida. Tras vencer la pausa, el primer turno permitido
+de CLUB comprueba todos los pendientes, incluidos los antiguos o sin hora. Si
+es rápido y hay candidatos, lee una sola ficha del club. Los calendarios por
+grupo quedan para el general ordinario. La lectura válida de la ficha vuelve
+a habilitar la agenda rápida. Si CLUB no tiene pendientes, el turno termina sin
+contactar con la FAB. La agenda registra el vencimiento antes de consultar: un
+fallo técnico se reintenta en el siguiente general ordinario y una nueva
+restricción espera a su propio vencimiento. La subida manual de una ficha
+guardada sigue disponible.
 
 ## Coste y fiabilidad
 
@@ -135,7 +143,8 @@ Un HTTP 402 identifica una restricción de Supabase. Si la causa es
 `exceed_egress_quota`, el registro de Actions indica que se ha agotado la
 transferencia y la siguiente ejecución programada vuelve a comprobar el acceso.
 Las escrituras masivas de partidos, clasificaciones y reintentos solicitan
-respuesta mínima. Las jornadas con estructura incompleta o con un marcador
+respuesta mínima, igual que el cierre de una ejecución y las operaciones de
+limpieza que sólo necesitan confirmar el éxito. Las jornadas con estructura incompleta o con un marcador
 publicado que vuelve en blanco conservan el grupo guardado. El registro recoge
 la incidencia y la pasada continúa con los demás grupos. Los marcadores
 corregidos con ambos tanteos se actualizan. Un torneo provincial descubierto sin categorías

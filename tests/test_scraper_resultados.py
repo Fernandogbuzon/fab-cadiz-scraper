@@ -26,6 +26,7 @@ class MemorySupabase:
         self.fail = fail
         self.strict_matches = strict_matches
         self.operations = []
+        self.delete_returns = []
 
     def table(self, name):
         return MemoryQuery(self, name)
@@ -58,7 +59,8 @@ class MemoryQuery:
         self.rows = copy.deepcopy(rows)
         return self
 
-    def delete(self):
+    def delete(self, *, returning="representation"):
+        self.client.delete_returns.append(returning)
         self.operation = "delete"
         return self
 
@@ -121,6 +123,7 @@ class RetryPersistenceTests(unittest.TestCase):
             scraper.guardar_intentos({})
         self.assertEqual(db.tables["scraper_retries"], [])
         self.assertEqual([op[1] for op in db.operations], ["delete"])
+        self.assertEqual(db.delete_returns, ["minimal"])
 
     def test_confirmed_result_deletes_retry_even_when_not_in_initial_snapshot(self):
         db = MemorySupabase({"scraper_retries": [{"match_key": "match-a", "intento": 1}]})
@@ -130,6 +133,16 @@ class RetryPersistenceTests(unittest.TestCase):
         ):
             scraper.guardar_intentos({}, {"match-a"})
         self.assertEqual(db.tables["scraper_retries"], [])
+
+    def test_full_retry_reset_does_not_return_deleted_rows(self):
+        db = MagicMock()
+        with patch.object(scraper, "get_supabase", return_value=db), patch.object(scraper, "INTENTOS_FILE"):
+            scraper.resetear_intentos()
+        db.table.assert_called_once_with("scraper_retries")
+        delete = db.table.return_value.delete
+        delete.assert_called_once_with(returning="minimal")
+        delete.return_value.neq.assert_called_once_with("match_key", "")
+        delete.return_value.neq.return_value.execute.assert_called_once_with()
 
     def test_unchanged_retry_state_has_no_database_writes(self):
         state = {"match-a": {"intentos": 2, "ultimo": PREVIOUS}}
@@ -166,6 +179,21 @@ class RetryPersistenceTests(unittest.TestCase):
 class ResultWriteTests(unittest.TestCase):
     def pending_db_row(self):
         return {**due_match(), "id": "id-a"}
+
+    def test_state_and_history_updates_keep_filters_without_returned_rows(self):
+        db = MagicMock()
+        matches, runs = MagicMock(), MagicMock()
+        db.table.side_effect = {"matches": matches, "scraper_runs": runs}.__getitem__
+        runs.insert.return_value.execute.return_value.data = [{"id": "run-a"}]
+        with patch.object(scraper, "get_supabase", return_value=db):
+            run_id = scraper._run_comenzar()
+            scraper.marcar_supabase_estado("partido-a", "aplazado")
+            scraper._run_finalizar(run_id, "completed", 1, 1, [])
+        self.assertEqual(run_id, "run-a")
+        for table, field, value in ((matches, "match_key", "partido-a"), (runs, "id", "run-a")):
+            self.assertEqual(table.update.call_args.kwargs, {"returning": "minimal"})
+            table.update.return_value.eq.assert_called_once_with(field, value)
+            table.update.return_value.eq.return_value.execute.assert_called_once_with()
 
     def test_sibling_squad_cannot_receive_a_score_when_only_its_match_is_pending(self):
         original = {**self.pending_db_row(), "local": "ADESA 80 VERDE"}
