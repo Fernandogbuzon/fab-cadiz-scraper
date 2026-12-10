@@ -32,6 +32,7 @@ import logging
 import unicodedata
 import hashlib
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote, urljoin, urlsplit
@@ -40,12 +41,15 @@ from dotenv import load_dotenv
 from pausa_fab import registrar_restriccion
 from fab_navegacion import FuenteRestringida, abrir_pagina, crear_browser, pausa, seleccionar_dropdown
 from scraper_precheck import CentralRestringida
+from scraper_config import cargar_config, limites_temporada, temporada_actual
 from scraper_common import (
+    build_match_key,
     build_stable_match_key,
     competition_storage_slug,
     con_marcador_validado,
     es_equipo_del_club,
     extraer_partidos_pagina,
+    jornada_compatible,
     marcador_confirmado,
     seasonal_match_key,
     fecha_iso,
@@ -88,16 +92,6 @@ def get_supabase():
 # ─── Configuración (desde team_config.json) ─────────────────────────────────
 
 SCRIPT_DIR = Path(__file__).parent
-CONFIG_FILE = SCRIPT_DIR / "team_config.json"
-
-def cargar_config() -> dict:
-    if not CONFIG_FILE.exists():
-        raise FileNotFoundError(
-            f"No se encontró {CONFIG_FILE}. "
-            "Copia team_config.example.json → team_config.json y ajústalo a tu equipo."
-        )
-    return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-
 _CFG = cargar_config()
 TEAM_NAME = _CFG["team_name"]
 TEAM_SLUG = _CFG["team_slug"]
@@ -237,6 +231,8 @@ async def extraer_partidos(page, categoria: str, fase: str, grupo: str, competic
     except Exception as error:
         raise CalendarioIncompleto(f"Calendario ilegible para {categoria} / {grupo}: {error}") from error
     for partido in partidos:
+        if not marcador_confirmado(partido):
+            partido.update(es_resultado=False, marcador_local=None, marcador_visitante=None)
         partido.update(
             categoria_completa=f"{categoria} - {fase} - {grupo}", fase=fase, grupo=grupo, competicion=competicion_nombre
         )
@@ -406,7 +402,8 @@ async def resolver_urls_actuales(page, urls: list[str]) -> list[str]:
     de funcionar en silencio en cada cambio de temporada. Si el índice falla
     usamos las URLs configuradas, salvo que la FAB haya denegado el acceso.
     """
-    if not PROVINCE_BASE_URL:
+    if not PROVINCE_BASE_URL or SEASON != temporada_actual():
+        # Una consulta histórica debe conservar los IDs federativos configurados.
         return urls
     try:
         await abrir_pagina(page, PROVINCE_BASE_URL + "/")
@@ -459,13 +456,13 @@ async def resolver_urls_actuales(page, urls: list[str]) -> list[str]:
 
 def _hash_partidos(partidos: list[dict]) -> str:
     """Hash SHA-256 reproducible de los partidos de un grupo para detectar cambios."""
-    key_fields = ["jornada", "fecha", "local", "visitante", "marcador_local", "marcador_visitante", "hora", "pabellon"]
+    key_fields = ["jornada", "fecha", "local", "visitante", "marcador_local", "marcador_visitante",
+                  "es_resultado", "finalizado_explicito", "hora", "pabellon"]
     normalized = sorted(
         [{k: p.get(k) for k in key_fields} for p in map(con_marcador_validado, partidos)],
         key=lambda p: (p.get("fecha", ""), p.get("local", ""), p.get("visitante", ""))
     )
-    # Version 2 invalidates hashes recorded before writes finished in older runs.
-    payload = {"version": 2, "partidos": normalized}
+    payload = {"version": 3, "partidos": normalized}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -643,6 +640,13 @@ def _upsert_matches_batch(sb, rows: list[dict]) -> bool:
         raise
 
 
+@lru_cache(maxsize=256)
+def temporadas_de_competicion(sb, url: str) -> frozenset[str]:
+    """La URL contiene el ID federativo. Consultar su historial una vez por pasada."""
+    filas = sb.table("competitions").select("season").eq("url", url).execute().data or []
+    return frozenset(fila["season"] for fila in filas)
+
+
 def guardar_supabase(
     partidos: list[dict], clasif: dict,
     cat: str, grupo: str, fase: str,
@@ -659,6 +663,25 @@ def guardar_supabase(
     sb = get_supabase()
     if not sb:
         raise RuntimeError("Supabase no disponible para guardar el calendario")
+
+    inicio, fin = limites_temporada(SEASON)
+    fechas = {fecha_iso(p.get("fecha", "")) for p in jugables} - {""}
+    anteriores = temporadas_de_competicion(sb, comp_url)
+    # Un ID ya asignado a otra temporada sigue siendo suyo aunque tenga una
+    # final aplazada en julio. Para IDs nuevos o reutilizados exigimos fechas.
+    confirmada = _CFG.get("competition_season_overrides", {}).get(comp_url)
+    if confirmada is not None and confirmada != SEASON:
+        raise CalendarioIncompleto(f"La URL {comp_url} está confirmada para {confirmada}, fuera de {SEASON}.")
+    if anteriores and SEASON not in anteriores and confirmada != SEASON:
+        raise CalendarioIncompleto(
+            f"La URL {comp_url} ya está asociada a {', '.join(sorted(anteriores))}. "
+            f"Comprueba en la FAB si se reutiliza para {SEASON} antes de añadirla a competition_season_overrides."
+        )
+    fechas_coherentes = fechas and all(inicio <= fecha < fin for fecha in fechas)
+    if anteriores != {SEASON} and not fechas_coherentes:
+        raise CalendarioIncompleto(
+            f"No se puede atribuir el calendario de {cat} / {grupo} a {SEASON}. Se conserva el grupo guardado."
+        )
 
     # 1. Competición
     comp_id = _upsert_competition(sb, comp_nombre, comp_carpeta, comp_url)
@@ -686,7 +709,7 @@ def guardar_supabase(
     previous = {}
     offset = 0
     while True:
-        pagina = (sb.table("matches").select("match_key, estado, hora", count="exact")
+        pagina = (sb.table("matches").select("match_key,estado,hora,local,visitante,es_resultado,marcador_local,marcador_visitante", count="exact")
                   .eq("group_id", group_id).order("match_key").range(offset, offset + 499).execute())
         filas = pagina.data or []
         previous.update({fila["match_key"]: fila for fila in filas})
@@ -696,20 +719,36 @@ def guardar_supabase(
 
     # 4. Partidos – upsert por match_key (dedup por match_key para evitar error 21000)
     matches_dict = {}
+    claves_en_revision = set()
     for p in map(con_marcador_validado, jugables):
         loc = p.get("local", "").strip()
         vis = p.get("visitante", "").strip()
 
         # match_key: fecha + equipos ordenados + categoría (dedup)
-        match_key = seasonal_match_key(SEASON, comp_carpeta, p.get("fecha", ""), loc, vis, cat)
+        base = seasonal_match_key(SEASON, comp_carpeta, p.get("fecha", ""), loc, vis, cat)
+        scoped = f"{base}_{group_id}"
+        legacy = build_match_key(p.get("fecha", ""), loc, vis, cat)
+        match_key = next((key for key in (scoped, base, f"{legacy}_{group_id}", legacy) if key in previous), scoped)
+        old = previous.get(match_key)
+        if old:
+            equipos_guardados = {slugify(old.get("local")), slugify(old.get("visitante"))}
+            if equipos_guardados != {slugify(loc), slugify(vis)}:
+                logger.warning(f"      Identidad incompatible en {match_key}. Se conserva el partido guardado.")
+                claves_en_revision.add(match_key)
+                continue
 
-        if match_key not in previous:
-            match_key = f"{match_key}_{group_id}"
-
-        estado = "finalizado" if p.get("es_resultado") else "proximo"
-        # Si ya existe, preferir la versión con resultado
-        if match_key in matches_dict and not p.get("es_resultado") and matches_dict[match_key].get("es_resultado"):
-            continue
+        confirmado = marcador_confirmado(p)
+        estado = "finalizado" if confirmado else "proximo"
+        anterior = matches_dict.get(match_key)
+        if anterior:
+            mismos_equipos = (anterior["local_slug"], anterior["visitante_slug"]) == (slugify(loc), slugify(vis))
+            puntuacion_distinta = confirmado and anterior["es_resultado"] and (
+                anterior["marcador_local"], anterior["marcador_visitante"]
+            ) != (p["marcador_local"], p["marcador_visitante"])
+            if not mismos_equipos or not jornada_compatible(anterior, p) or puntuacion_distinta:
+                raise CalendarioIncompleto(f"Partidos o marcadores contradictorios para {loc} – {vis} en {cat} / {grupo}.")
+            if anterior["es_resultado"] and not confirmado:
+                continue
         matches_dict[match_key] = {
             "match_key": match_key,
             "group_id": group_id,
@@ -731,17 +770,33 @@ def guardar_supabase(
                 loc,
                 vis,
             ),
-            "marcador_local": p.get("marcador_local"),
-            "marcador_visitante": p.get("marcador_visitante"),
+            "marcador_local": p["marcador_local"] if confirmado else None,
+            "marcador_visitante": p["marcador_visitante"] if confirmado else None,
             "pabellon": p.get("pabellon", ""),
-            "es_resultado": p.get("es_resultado", False),
+            "es_resultado": confirmado,
             "estado": estado,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
 
+    recuperados = 0
     for key, match in matches_dict.items():
-        if previous.get(key, {}).get("estado") == "finalizado" and not match["es_resultado"]:
-            raise CalendarioIncompleto(f"La FAB omitió un marcador publicado de {cat} / {grupo}. Se conserva el grupo guardado.")
+        old = previous.get(key, {})
+        if match["es_resultado"] or not (old.get("es_resultado") or old.get("estado") == "finalizado"):
+            continue
+        ml, mv = old.get("marcador_local"), old.get("marcador_visitante")
+        if not all(type(valor) is int and 0 <= valor <= 999 for valor in (ml, mv)):
+            logger.warning(f"      Marcador histórico incompleto en {key}. El partido vuelve a quedar pendiente.")
+            continue
+        if ml == mv == 0:
+            logger.warning(f"      Se mantiene el 0–0 publicado de {key}. La lectura actual no acredita su cierre.")
+        if slugify(old["local"]) == match["visitante_slug"] and slugify(old["visitante"]) == match["local_slug"]:
+            ml, mv = mv, ml
+        match.update(marcador_local=ml, marcador_visitante=mv, es_resultado=True, estado="finalizado")
+        recuperados += 1
+    if recuperados:
+        logger.warning(f"      La FAB omitió {recuperados} marcador(es) conocido(s) de {cat} / {grupo}. Se mantienen en la clasificación.")
+    if recuperados or len(matches_dict) < len(jugables):
+        clasif = calcular_clasificacion(list(matches_dict.values()), cat, fase, grupo, comp_nombre)
 
     # ── Detectar series ya cerradas en fases playoff para eliminar ghost games ──
     # Se consulta el formato de serie en team_config.json (playoff_formats).
@@ -796,7 +851,7 @@ def guardar_supabase(
             logger.info(f"      🚫 Ghost game eliminado (serie cerrada): {gk}")
 
     matches_to_upsert = list(matches_dict.values())
-    current_keys = set(matches_dict.keys())
+    current_keys = set(matches_dict) | claves_en_revision
 
     if matches_to_upsert:
         # Un horario nuevo necesita un presupuesto nuevo de consultas, incluso
@@ -842,7 +897,7 @@ def guardar_supabase(
         raise
 
     # 5. Clasificaciones – reemplazar por group_id
-    clasif_data = clasif.get("clasificacion", [])
+    clasif_data = [] if claves_en_revision else clasif.get("clasificacion", [])
     if clasif_data:
         try:
             standings_rows = []
@@ -874,6 +929,9 @@ def guardar_supabase(
             logger.error(f"      ❌ Supabase standings: {e}")
             raise
 
+    if claves_en_revision:
+        # La próxima pasada debe volver a contrastar los nombres aunque la web siga idéntica.
+        nuevo_hash = hashlib.sha256(f"identidad-pendiente:{nuevo_hash}".encode()).hexdigest()
     _guardar_hash(sb, group_id, nuevo_hash)
     return True
 
@@ -914,12 +972,12 @@ def carpeta_competicion(nombre: str) -> str:
 # ─── Scraper de una competición ──────────────────────────────────────────────
 
 def nombres_club_del_grupo(partidos: list[dict], solo_temporada: bool) -> set[str]:
-    inicio, fin = SEASON.split("-")
+    inicio, fin = limites_temporada(SEASON)
     nombres = set()
     for partido in partidos:
         if solo_temporada:
             fecha = fecha_iso(partido.get("fecha", ""))
-            if not f"{inicio}-07-01" <= fecha < f"{fin}-07-01":
+            if not inicio <= fecha < fin:
                 continue
         for lado in ("local", "visitante"):
             nombre = partido[lado].strip()
@@ -1067,13 +1125,13 @@ async def scrape_una_competicion(
                     nombres_club = nombres_club_del_grupo(partidos, solo_temporada=solo_grupos_club)
                     if solo_grupos_club and not nombres_club:
                         continue
-                    registrar_aliases_club(nombres_club, aliases_registrados)
                     logger.info(f"      👥 {len(agrupar_por_equipo(partidos))} equipos")
                     clasif = calcular_clasificacion(partidos, cat_nombre, fase_nombre, grupo_nombre, comp_nombre)
                     hubo_cambios = guardar_supabase(
                         partidos, clasif, cat_nombre, grupo_nombre, fase_nombre,
                         comp_nombre, comp_carpeta, url
                     )
+                    registrar_aliases_club(nombres_club, aliases_registrados)
                 except CalendarioIncompleto as error:
                     if errores_grupo is None:
                         raise
@@ -1107,6 +1165,7 @@ async def scrape_todas(
     headless: bool = False,
     parallel: bool = False,
 ):
+    temporadas_de_competicion.cache_clear()
     # Obtener URLs: desde DB si está configurado, sino desde config local
     urls_base = obtener_urls_desde_db() if COMPETITIONS_FROM_DB else COMPETICIONES
 
@@ -1222,9 +1281,11 @@ async def modo_automatico(headless: bool = False, filtro_comp: Optional[str] = N
     Lun–Vie: cada 2 horas.
     Sáb–Dom 8:00–23:59: cada 30 minutos.
     """
+    global SEASON
     logger.info("🔄 Modo automático activado")
     while True:
         try:
+            SEASON = cargar_config()["season"]
             await scrape_todas(filtro_comp=filtro_comp, headless=headless, parallel=parallel)
         except FuenteRestringida:
             raise

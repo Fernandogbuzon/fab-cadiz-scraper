@@ -84,12 +84,36 @@ class Agenda(unittest.IsolatedAsyncioTestCase):
             api.assert_not_called()
         self.assertFalse(AgendaClub(self.ruta).activos(ahora))
 
+    async def test_recuperacion_historica_no_cambia_la_agenda_de_la_temporada_actual(self):
+        self.preparar()
+        antes = self.ruta.read_bytes()
+        with patch.dict(os.environ, {"FAB_RITMO_CLUB": "general", "FAB_ESTADO_CLUB": str(self.ruta),
+                                     "GITHUB_OUTPUT": "", "FAB_PENDIENTES_ARCHIVO": ""}), \
+                patch.object(club, "cargar_config", return_value={**CONFIG, "season": "2026-2027"}), \
+                patch.object(club, "api_club", return_value={"partidos": []}) as api:
+            await club.main(comprobar=True, temporada="2024-2025")
+            api.assert_called_once_with(temporada="2024-2025")
+        self.assertEqual(self.ruta.read_bytes(), antes)
+
+    async def test_verificacion_en_indice_detiene_los_calendarios_individuales(self):
+        leer, publicar = AsyncMock(), Mock()
+        config = {**CONFIG, "discover_club_competitions": True}
+        with patch.object(club, "leer_ficha_club", return_value={}), \
+                patch.object(club, "leer_html_fab", return_value="<title>Just a moment...</title>") as indice:
+            with self.assertRaises(club.FuenteRestringida):
+                await club.recuperar([PARTIDO], config, leer, publicar)
+        indice.assert_called_once()
+        leer.assert_not_awaited()
+        publicar.assert_not_called()
+
     async def test_rapido_lee_una_ficha_y_deja_los_grupos_para_la_general(self):
         leer, publicar = AsyncMock(), Mock()
-        with patch.object(club, "leer_ficha_club", return_value={}) as ficha:
-            await club.recuperar([PARTIDO, {**PARTIDO, "id": "p2", "grupo": "B"}], CONFIG, leer,
-                                 publicar, solo_ficha=True)
+        with patch.object(club, "leer_ficha_club", return_value={}) as ficha, \
+                patch.object(club, "leer_indice_competiciones") as indice:
+            await club.recuperar([PARTIDO, {**PARTIDO, "id": "p2", "grupo": "B"}],
+                                 {**CONFIG, "discover_club_competitions": True}, leer, publicar, solo_ficha=True)
             ficha.assert_called_once()
+            indice.assert_not_called()
             leer.assert_not_awaited()
             publicar.assert_not_called()
         with patch.object(club, "leer_ficha_club", side_effect=ValueError("Sin calendario")):

@@ -27,6 +27,13 @@ class DropdownEfficiencyTests(unittest.IsolatedAsyncioTestCase):
             urls = await scraper_competicion.resolver_urls_actuales(page, [base + "/delegacion-competicion-1/copa"])
         self.assertEqual(urls, [base + "/delegacion-competicion-2/copa", base + "/delegacion-competicion-3/premini"])
 
+    async def test_pinned_historical_season_keeps_its_original_source_ids(self):
+        page = AsyncMock()
+        urls = ["https://example.test/delegacion-competicion-1/copa"]
+        with patch.object(scraper_competicion, "SEASON", "2020-2021"):
+            self.assertEqual(await scraper_competicion.resolver_urls_actuales(page, urls), urls)
+        page.goto.assert_not_called()
+
     async def test_el_indice_denegado_no_devuelve_urls_alternativas(self):
         base = scraper_competicion.PROVINCE_BASE_URL + "/"
         for estado, cabeceras in [(401, {}), (403, {}), (429, {"Retry-After": "7200"}),
@@ -42,6 +49,7 @@ class DropdownEfficiencyTests(unittest.IsolatedAsyncioTestCase):
                 page.goto.assert_awaited_once()
                 page.wait_for_selector.assert_not_awaited()
 
+    @patch.object(scraper_competicion, "SEASON", "2026-2027")
     def test_discovery_preserves_both_squads_and_excludes_unrelated_names_and_old_dates(self):
         partidos = [
             {"fecha": "21/11/2026", "local": "ADESA 80 VERDE", "visitante": "ADESA80 BLANCO"},

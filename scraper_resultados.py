@@ -20,23 +20,22 @@ Uso:
 
 import asyncio
 import json
-import re
 import sys
 import os
 import argparse
 import logging
-import unicodedata
-from difflib import SequenceMatcher
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
+from urllib.parse import unquote, urlsplit
 
 from dotenv import load_dotenv
+from scraper_config import cargar_config
 from pausa_fab import registrar_restriccion
 from fab_navegacion import FuenteRestringida, abrir_pagina, crear_browser, pausa, seleccionar_dropdown
 from scraper_common import (
-    build_lookup_key, es_equipo_del_club, extraer_partidos_pagina, fecha_iso,
-    fecha_key, marcador_confirmado, parse_fecha_hora, slugify as _shared_slugify,
+    build_lookup_key, extraer_partidos_pagina, fecha_iso, jornada_compatible,
+    marcador_confirmado, parse_fecha_hora, slugify as _shared_slugify,
 )
 from scraper_schedule import MADRID, pending_matches, utc_now
 from scraper_precheck import load_context
@@ -75,16 +74,6 @@ def get_supabase():
 # ─── Configuracion (desde team_config.json) ─────────────────────────────
 
 SCRIPT_DIR = Path(__file__).parent
-CONFIG_FILE = SCRIPT_DIR / "team_config.json"
-
-def cargar_config() -> dict:
-    if not CONFIG_FILE.exists():
-        raise FileNotFoundError(
-            f"No se encontró {CONFIG_FILE}. "
-            "Copia team_config.example.json → team_config.json y ajústalo a tu equipo."
-        )
-    return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-
 _CFG = cargar_config()
 TEAM_NAME = _CFG["team_name"]
 TEAM_SLUG = _CFG["team_slug"]
@@ -186,61 +175,6 @@ def slugify(text: str) -> str:
     return _shared_slugify(text)
 
 
-def normalizar_nombre(nombre: str) -> str:
-    """Normaliza un nombre de equipo para comparación robusta.
-    Quita acentos, pasa a minúsculas, elimina espacios extra."""
-    s = unicodedata.normalize("NFD", nombre)
-    s = s.encode("ascii", "ignore").decode("ascii")
-    s = s.lower().strip()
-    s = re.sub(r"\s+", " ", s)
-    return s
-
-
-def nombres_coinciden(nombre_json: str, nombre_web: str) -> bool:
-    """Compara nombres de equipos de forma flexible.
-    Los patrocinadores rotan (ej: 'ISAVAL CBA' → 'NOATUM LOGISTIC CBA'),
-    así que hacemos matching parcial inteligente."""
-    a = normalizar_nombre(nombre_json)
-    b = normalizar_nombre(nombre_web)
-
-    if not a or not b:
-        return False
-    # Exacto
-    if a == b:
-        return True
-
-    # Las variantes del club son inscripciones distintas (color, letra, año).
-    if es_equipo_del_club(a, TEAM_NAME) or es_equipo_del_club(b, TEAM_NAME):
-        return slugify(a) == slugify(b)
-
-    # Uno contenido en el otro (ej: 'CBA' en 'ISAVAL CBA')
-    if a in b or b in a:
-        return True
-
-    # Comparar últimas palabras (el "nombre base" del club suele ir al final)
-    # Ej: "ISAVAL CBA" → "CBA", "NOATUM LOGISTIC CBA" → "CBA"
-    palabras_a = a.split()
-    palabras_b = b.split()
-    if len(palabras_a) >= 1 and len(palabras_b) >= 1:
-        # Última palabra igual (el nombre del club)
-        if palabras_a[-1] == palabras_b[-1] and len(palabras_a[-1]) >= 3:
-            return True
-        # Últimas 2 palabras iguales
-        if len(palabras_a) >= 2 and len(palabras_b) >= 2:
-            if palabras_a[-2:] == palabras_b[-2:]:
-                return True
-
-    # Primeras palabras iguales (ej: "SD CANDRAY ..." → "SD CANDRAY")
-    if len(palabras_a) >= 2 and len(palabras_b) >= 2:
-        if palabras_a[:2] == palabras_b[:2]:
-            return True
-
-    # Ratio de similitud con SequenceMatcher
-    ratio = SequenceMatcher(None, a, b).ratio()
-    if ratio >= 0.6:
-        return True
-
-    return False
 
 
 # ─── Detectar partidos pendientes ────────────────────────────────────────────
@@ -319,80 +253,28 @@ async def obtener_opciones(page, selector: str) -> list[dict]:
 # ─── Match dropdown to folder ───────────────────────────────────────────────
 
 def match_opcion_a_carpeta(opciones: list[dict], carpeta: str) -> Optional[str]:
-    """Busca la opción del dropdown que mejor coincide con el nombre de carpeta.
-    Prioriza exacto > exacto sin acentos > mejor substring."""
-    def strip_accents(s):
-        return unicodedata.normalize("NFD", s).encode("ascii", "ignore").decode("ascii").lower().strip()
+    """Devuelve la única opción que conserva la etiqueta del calendario almacenado."""
+    etiqueta = slugify(carpeta)
+    if not etiqueta:
+        return None
+    candidatas = [opt["value"] for opt in opciones if opt["value"] and slugify(opt["text"]) == etiqueta]
+    return candidatas[0] if len(candidatas) == 1 else None
 
-    carpeta_norm = carpeta.replace("-", " ").lower().strip()
-    carpeta_ascii = strip_accents(carpeta.replace("-", " "))
 
-    # Paso 1: Match exacto (con y sin acentos)
-    for opt in opciones:
-        opt_norm = opt["text"].lower().strip()
-        if opt_norm == carpeta_norm:
-            return opt["value"]
-    for opt in opciones:
-        if strip_accents(opt["text"]) == carpeta_ascii:
-            return opt["value"]
-
-    # Paso 2: Substring match - buscar el MEJOR match (más largo overlap)
-    best_match = None
-    best_text = ""
-    best_score = 0
-    for opt in opciones:
-        opt_ascii = strip_accents(opt["text"])
-        # Solo match si la carpeta está contenida en la opción
-        # (no al revés, para evitar 'grupo a' matcheando 'grupo ascenso')
-        if carpeta_ascii == opt_ascii:
-            return opt["value"]
-        # Substring: carpeta contenida en opción, y la longitud es similar
-        if carpeta_ascii in opt_ascii:
-            score = len(carpeta_ascii) / max(len(opt_ascii), 1)
-            if score > best_score:
-                best_score = score
-                best_match = opt["value"]
-                best_text = opt["text"]
-        elif opt_ascii in carpeta_ascii:
-            score = len(opt_ascii) / max(len(carpeta_ascii), 1)
-            if score > best_score:
-                best_score = score
-                best_match = opt["value"]
-                best_text = opt["text"]
-
-    if best_match and best_score >= 0.5:
-        # Match no exacto: registrar para que los mis-bindings sean visibles en logs CI
-        logger.info(f"  Match aproximado (substring, score={best_score:.2f}): '{carpeta}' → '{best_text}'")
-        return best_match
-
-    # Paso 3: Match por números extraídos (ej: "JORNADAS-5ª-10ª" → "5 10",
-    # útil cuando la web cambia la literalidad pero conserva el rango numérico)
-    nums_carpeta = re.findall(r"\d+", carpeta_ascii)
-    if len(nums_carpeta) >= 2:
-        for opt in opciones:
-            nums_opt = re.findall(r"\d+", strip_accents(opt["text"]))
-            if nums_carpeta == nums_opt:
-                logger.info(f"  Fase matcheada por números {nums_carpeta}: '{carpeta}' → '{opt['text']}'")
-                return opt["value"]
-
-    return None
+def misma_competicion(url_actual: str, url_esperada: str) -> bool:
+    actual, esperada = urlsplit(url_actual), urlsplit(url_esperada)
+    return (actual.scheme == esperada.scheme and actual.netloc == esperada.netloc
+            and unquote(actual.path).rstrip("/") == unquote(esperada.path).rstrip("/"))
 
 
 # ─── Scraping dirigido de un grupo ──────────────────────────────────────────
 
 async def scrape_grupo(page, comp_url, cat_carpeta, fase_carpeta, grupo_carpeta) -> list[dict]:
-    page_url = page.url or ""
-    # Extraer el ID de competición (delegacion-competicion-XXXX) para comparar
-    comp_id = ""
-    if "/delegacion-competicion" in comp_url:
-        parts = comp_url.split("/delegacion-competicion")
-        comp_id = "/delegacion-competicion" + parts[1].split("/")[0]
-
-    if not comp_id or comp_id not in page_url:
+    if not misma_competicion(page.url, comp_url):
         logger.info(f"  Navegando a: {comp_url}")
         await abrir_pagina(page, comp_url)
-        if not await esperar_pagina(page, timeout=60000):
-            logger.error("  No se pudo cargar la pagina")
+        if not await esperar_pagina(page, timeout=60000) or not misma_competicion(page.url, comp_url):
+            logger.error("  No se pudo cargar la competición solicitada")
             return []
         await esperar_dropdown_con_opciones(page, SEL_CAT)
         await pausa(1.0)
@@ -416,8 +298,6 @@ async def scrape_grupo(page, comp_url, cat_carpeta, fase_carpeta, grupo_carpeta)
     fases = [f for f in fases if f["value"]]
     fase_value = match_opcion_a_carpeta(fases, fase_carpeta)
     if not fase_value:
-        fase_value = fases[0]["value"] if len(fases) == 1 else None
-    if not fase_value:
         opciones_disp = [f["text"] for f in fases]
         logger.error(f"  Fase '{fase_carpeta}' no encontrada. Opciones disponibles: {opciones_disp}")
         return []
@@ -432,8 +312,6 @@ async def scrape_grupo(page, comp_url, cat_carpeta, fase_carpeta, grupo_carpeta)
     grupos = await obtener_opciones(page, SEL_GRUPO)
     grupos = [g for g in grupos if g["value"]]
     grupo_value = match_opcion_a_carpeta(grupos, grupo_carpeta)
-    if not grupo_value:
-        grupo_value = grupos[0]["value"] if len(grupos) == 1 else None
     if not grupo_value:
         logger.error(f"  Grupo '{grupo_carpeta}' no encontrado")
         return []
@@ -478,14 +356,9 @@ async def scrape_otros_grupos_en_fase(
         logger.info(f"  ♻️  Fase '{fase_carpeta}' ya escaneada en esta ejecución (caché)")
         return cache[cache_key]
     all_partidos: list[dict] = []
-    comp_id = ""
-    if "/delegacion-competicion" in comp_url:
-        parts = comp_url.split("/delegacion-competicion")
-        comp_id = "/delegacion-competicion" + parts[1].split("/")[0]
-
-    if not comp_id or comp_id not in (page.url or ""):
+    if not misma_competicion(page.url, comp_url):
         await abrir_pagina(page, comp_url)
-        if not await esperar_pagina(page, timeout=60000):
+        if not await esperar_pagina(page, timeout=60000) or not misma_competicion(page.url, comp_url):
             raise RuntimeError("No se pudo leer la fase para buscar grupos alternativos")
         await esperar_dropdown_con_opciones(page, SEL_CAT)
         await pausa(1.0)
@@ -502,8 +375,6 @@ async def scrape_otros_grupos_en_fase(
     fases = await obtener_opciones(page, SEL_FASE)
     fases = [f for f in fases if f["value"]]
     fase_value = match_opcion_a_carpeta(fases, fase_carpeta)
-    if not fase_value:
-        fase_value = fases[0]["value"] if len(fases) == 1 else None
     if not fase_value:
         raise RuntimeError("No se pudo leer la fase para buscar grupos alternativos")
     if not await seleccionar_dropdown(page, SEL_FASE, DDL_FASES, fase_value):
@@ -541,132 +412,88 @@ async def scrape_otros_grupos_en_fase(
 
 def actualizar_supabase_resultados(partidos_web: list[dict], group_id: str = None,
                                    competition_id: str = None, esperado: dict | None = None) -> set[str]:
-    """
-    Actualiza resultados de partidos en Supabase a partir de los datos web.
-    Devuelve el set de match_keys actualizados.
-    Si se pasa group_id, filtra por ese grupo para evitar contaminación entre categorías.
-    Si NO hay group_id (búsqueda en grupos alternativos) pero sí competition_id, acota a
-    esa competición: evita escanear toda la tabla matches y, sobre todo, evita cruzar un
-    resultado con un partido de OTRA competición (mismo nombre de equipo, fecha similar).
-
-    Implementación batch: 1 SELECT para obtener todos los matches del grupo +
-    1 upsert masivo. Evita el patrón N×(SELECT LIKE + UPDATE) del código anterior.
-    """
+    """Guarda marcadores confirmados de encuentros identificados por fecha, equipos y jornada."""
     sb = get_supabase()
     if not sb:
         raise RuntimeError("Supabase no disponible para guardar resultados")
     if not group_id and not competition_id:
         raise ValueError("Los resultados deben acotarse a un grupo o competición")
 
-    con_resultado = [pw for pw in partidos_web if marcador_confirmado(pw)]
+    con_resultado = [p for p in partidos_web if marcador_confirmado(p)]
     if not con_resultado:
         return set()
 
-    # 1. Obtener todos los matches del grupo en una sola consulta
+    # Incluso la fila que queda al otro lado del límite de PostgREST puede hacer ambiguo el cruce.
+    db_lookup: dict[str, list[dict]] = {}
+    offset = 0
     try:
-        query = sb.table("matches").select(
-            "match_key,fecha,local,visitante,es_resultado,group_id,competition_id,hora,pabellon"
-        )
-        if group_id:
-            query = query.eq("group_id", group_id)
-        elif competition_id:
-            query = query.eq("competition_id", competition_id)
-            if esperado:
-                query = query.eq("fecha_iso", fecha_iso(esperado["fecha"]))
-        existing = query.execute()
+        while True:
+            query = sb.table("matches").select(
+                "match_key,fecha,local,visitante,jornada,es_resultado,group_id,competition_id,hora,pabellon",
+                count="exact",
+            )
+            if group_id:
+                query = query.eq("group_id", group_id)
+            else:
+                query = query.eq("competition_id", competition_id)
+                if esperado:
+                    query = query.eq("fecha_iso", fecha_iso(esperado["fecha"]))
+            page = query.order("match_key").range(offset, offset + 499).execute()
+            for row in page.data:
+                key = build_lookup_key(row["fecha"], row["local"], row["visitante"])
+                db_lookup.setdefault(key, []).append(row)
+            offset += len(page.data)
+            if not page.data or (page.count is not None and offset >= page.count):
+                break
     except Exception as e:
         raise RuntimeError("No se pudieron leer los partidos para guardar resultados") from e
 
-    db_rows = existing.data or []
-    if not db_rows:
-        logger.warning(f"  ⚠️  DB devolvió 0 filas para group_id={group_id}. "
-                       "Puede que el calendario no esté en Supabase para este grupo.")
-        return set()
-
-    # 2. Construir lookup: fecha_sin_barras + equipos_ordenados → match de BD
-    #    Normalizamos las fechas a DDMMYYYY con ceros (ej: "25/4/2026" → "25042026")
-    db_lookup: dict[str, list[dict]] = {}
-    for m in db_rows:
-        key = build_lookup_key(m["fecha"], m["local"], m["visitante"])
-        db_lookup.setdefault(key, []).append(m)
-
-    logger.info(f"  🗄️  Supabase: {len(db_rows)} matches en el grupo para cruzar")
-
-    # 3. Cruzar resultados web con matches de BD
-    updates: list[dict] = []
+    pendientes = {}
+    conflictos = set()
     actualizados: set[str] = set()
     ts = utc_now().isoformat()
-
-    def _buscar_db_match(fecha_web: str, loc_web: str, vis_web: str) -> Optional[dict]:
-        """Primero match exacto por clave; si falla, intento fuzzy por nombre de equipo.
-        Si sigue fallando, prueba ±1 día (la web y la BD a veces difieren en 1 día)."""
-        key = build_lookup_key(fecha_web, loc_web, vis_web)
-        exactos = db_lookup.get(key, [])
-        if exactos:
-            return exactos[0] if len(exactos) == 1 else None
-        if not group_id:
-            return None
-        candidatos = [
-            m for m in db_rows if fecha_key(m["fecha"]) == fecha_key(fecha_web)
-            and ((nombres_coinciden(loc_web, m["local"]) and nombres_coinciden(vis_web, m["visitante"]))
-                 or (nombres_coinciden(loc_web, m["visitante"]) and nombres_coinciden(vis_web, m["local"])))
-        ]
-        if candidatos:
-            return candidatos[0] if len(candidatos) == 1 else None
-
-        # Para una fecha desplazada exigimos los dos equipos exactos y un único partido.
-        try:
-            dia = datetime.strptime(fecha_web, "%d/%m/%Y")
-        except ValueError:
-            return None
-        cercanos = []
-        for delta in (-1, 1):
-            fecha = (dia + timedelta(days=delta)).strftime("%d/%m/%Y")
-            cercanos.extend(db_lookup.get(build_lookup_key(fecha, loc_web, vis_web), []))
-        return cercanos[0] if len(cercanos) == 1 else None
-
-    sin_match: list[str] = []
-    seen_updates: set[str] = set()
     for pw in con_resultado:
-        loc = pw.get("local", "").strip()
-        vis = pw.get("visitante", "").strip()
-        if not loc or not vis:
+        fecha = pw.get("fecha", "")
+        loc, vis = pw.get("local", ""), pw.get("visitante", "")
+        if not fecha_iso(fecha) or not slugify(loc) or not slugify(vis) or slugify(loc) == slugify(vis):
             continue
-        db_match = _buscar_db_match(pw.get("fecha", ""), loc, vis)
-        if not db_match or (esperado and db_match["match_key"] != esperado["pid"]):
-            sin_match.append(f"{pw.get('fecha','')} {loc} vs {vis}")
+        key = build_lookup_key(fecha, loc, vis)
+        candidatos = [m for m in db_lookup.get(key, []) if jornada_compatible(m, pw)]
+        if len(candidatos) != 1:
+            logger.warning(f"Sin cruce único: {fecha} {loc} vs {vis}")
             continue
-        if db_match.get("es_resultado"):
-            # No contar resultados históricos como nuevas escrituras.
+        partido = candidatos[0]
+        pid = partido["match_key"]
+        if partido["es_resultado"] or (esperado and pid != esperado["pid"]):
             continue
-        if db_match["match_key"] in seen_updates:
-            continue
-        seen_updates.add(db_match["match_key"])
-        direct = nombres_coinciden(loc, db_match["local"]) and nombres_coinciden(vis, db_match["visitante"])
-        reverse_exact = slugify(loc) == slugify(db_match["visitante"]) and slugify(vis) == slugify(db_match["local"])
-        reverse = reverse_exact or (not direct and nombres_coinciden(loc, db_match["visitante"])
-                                    and nombres_coinciden(vis, db_match["local"]))
         ml, mv = pw["marcador_local"], pw["marcador_visitante"]
-        if reverse:
+        if slugify(loc) == slugify(partido["visitante"]):
             ml, mv = mv, ml
-        updates.append({
-            "match_key": db_match["match_key"],
-            # PostgreSQL validates NOT NULL before resolving ON CONFLICT. A
-            # partial upsert with only scores cannot update this schema.
-            "group_id": db_match["group_id"],
-            "competition_id": db_match["competition_id"],
-            "fecha": db_match["fecha"],
-            "local": db_match["local"],
-            "visitante": db_match["visitante"],
+        if pid in pendientes:
+            anterior = pendientes[pid]
+            if (ml, mv) != (anterior["marcador_local"], anterior["marcador_visitante"]):
+                conflictos.add(pid)
+            continue
+        pendientes[pid] = {
+            "match_key": pid,
+            # PostgreSQL valida los campos obligatorios antes de resolver ON CONFLICT.
+            "group_id": partido["group_id"],
+            "competition_id": partido["competition_id"],
+            "fecha": partido["fecha"],
+            "local": partido["local"],
+            "visitante": partido["visitante"],
             "marcador_local": ml,
             "marcador_visitante": mv,
             "es_resultado": True,
             "estado": "finalizado",
-            "hora": pw.get("hora") or db_match.get("hora", ""),
-            "pabellon": pw.get("pabellon") or db_match.get("pabellon", ""),
+            "hora": pw.get("hora") or partido.get("hora", ""),
+            "pabellon": pw.get("pabellon") or partido.get("pabellon", ""),
             "updated_at": ts,
-        })
+        }
 
+    if conflictos:
+        logger.warning(f"Marcadores contradictorios en la FAB para {sorted(conflictos)}")
+    updates = [row for pid, row in pendientes.items() if pid not in conflictos]
     # 4. Upsert en bloque (on_conflict=match_key)
     if updates:
         try:
@@ -678,8 +505,6 @@ def actualizar_supabase_resultados(partidos_web: list[dict], group_id: str = Non
         except Exception as e:
             raise RuntimeError("No se pudieron persistir los resultados") from e
 
-    if sin_match:
-        logger.warning(f"  ⚠️  {len(sin_match)} resultado(s) web sin match en DB: {sin_match}")
     if actualizados:
         logger.info(f"  🗄️  Supabase: {len(actualizados)} resultado(s) encontrados")
     return actualizados

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import scraper_competicion as calendar
-from scraper_common import seasonal_match_key
+from scraper_common import build_match_key, seasonal_match_key
 
 
 class CalendarQuery:
@@ -51,6 +51,8 @@ class CalendarQuery:
         return self
 
     def execute(self):
+        if self.table == "competitions" and self.columns == "season":
+            return SimpleNamespace(data=[{"season": temporada} for temporada in self.database.source_seasons])
         if self.table == "content_hashes":
             return SimpleNamespace(data=[{"content_hash": self.database.stored_hash}] if self.database.stored_hash else [])
         if self.table == "scraper_retries" and self.deleted:
@@ -59,7 +61,7 @@ class CalendarQuery:
                 raise RuntimeError("retry storage unavailable")
             self.database.deleted_batches.append(self.keys)
             return SimpleNamespace(data=[])
-        if self.columns == "match_key, estado, hora":
+        if self.table == "matches" and self.columns:
             if self.database.fail_cleanup:
                 raise RuntimeError("match lookup unavailable")
             group = dict(self.filters)["group_id"]
@@ -88,6 +90,7 @@ class CalendarRpc:
 class CalendarDatabase:
     def __init__(self, previous):
         self.previous = previous
+        self.source_seasons = []
         self.current_keys = []
         self.written = []
         self.events = []
@@ -120,6 +123,9 @@ class CalendarDatabase:
 
 
 class CalendarRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(calendar, "SEASON", "2026-2027"))
+
     def make_match(self, visitor="CB Cadiz", hour="16:00"):
         return {
             "fecha": "16/10/2026", "hora": hour, "local": "ADESA 80", "visitante": visitor,
@@ -128,6 +134,8 @@ class CalendarRetryTests(unittest.TestCase):
 
     def previous(self, match, hour="18:00", state="esperando_resultado"):
         return {
+            "local": match["local"],
+            "visitante": match["visitante"],
             "match_key": seasonal_match_key(calendar.SEASON, "copa", match["fecha"], match["local"], match["visitante"], "Junior"),
             "hora": hour,
             "estado": state,
@@ -224,15 +232,118 @@ class CalendarRetryTests(unittest.TestCase):
                 self.assertEqual(database.events, [])
                 self.assertEqual(database.queries, [])
 
-    def test_missing_score_cannot_overwrite_a_known_final_result_or_its_standings(self):
+    def test_stale_mixed_or_undated_calendar_cannot_write_into_new_season(self):
         partido = self.make_match()
-        db = CalendarDatabase([self.previous(partido, state="finalizado")])
-        with self.assertRaisesRegex(RuntimeError, "marcador publicado"):
-            self.save(db, [partido, self.make_match("CB Nuevo")], standings={"clasificacion": [{"equipo": "ADESA 80"}]})
-        self.assertEqual(db.events, [])
+        viejo = {**partido, "fecha": "30/06/2026"}
+        sin_fecha = {**partido, "fecha": ""}
+        for grupo in ([viejo], [viejo, partido], [sin_fecha], [{**partido, "fecha": "01/07/2027"}]):
+            with self.subTest(grupo=grupo):
+                db = CalendarDatabase([])
+                with self.assertRaisesRegex(calendar.CalendarioIncompleto, "2026-2027"):
+                    self.save(db, grupo)
+                self.assertEqual([q.table for q in db.queries], ["competitions"])
+                self.assertEqual(db.events, [])
+        db = CalendarDatabase([])
+        self.assertTrue(self.save(db, [sin_fecha, {**partido, "fecha": "01/07/2026"}]))
+        self.assertEqual(len(db.written), 2)
+
+    def test_published_competition_id_keeps_postponed_july_game_in_its_original_season(self):
+        normal = self.make_match()
+        aplazado = {**self.make_match("CB Puerto"), "fecha": "12/07/2027"}
+        db = CalendarDatabase([])
+        db.source_seasons = ["2026-2027"]
+        self.assertTrue(self.save(db, [normal, aplazado]))
+        self.assertEqual(len(db.written), 2)
+        with patch.object(calendar, "SEASON", "2027-2028"):
+            with self.assertRaises(calendar.CalendarioIncompleto):
+                self.save(db, [aplazado])
+            self.assertEqual(len(db.written), 2)
+
+    def test_reused_id_requires_verified_url_and_season_and_consistent_new_calendar(self):
+        normal = self.make_match()
+        siguiente = {**normal, "fecha": "16/10/2027"}
+        db = CalendarDatabase([])
+        db.source_seasons = ["2026-2027"]
+        with patch.object(calendar, "SEASON", "2027-2028"):
+            with self.assertRaisesRegex(calendar.CalendarioIncompleto, "competition_season_overrides"):
+                self.save(db, [siguiente])
+            with patch.dict(calendar._CFG, competition_season_overrides={"https://example.test/copa": "2027-2028"}):
+                for calendario in ([normal], [normal, siguiente]):
+                    with self.assertRaises(calendar.CalendarioIncompleto):
+                        self.save(db, calendario)
+                self.assertEqual(db.written, [])
+                self.assertTrue(self.save(db, [siguiente]))
+                self.assertTrue(db.written[0]["match_key"].startswith("2027-2028_"))
+                with patch.object(calendar, "SEASON", "2026-2027"):
+                    with self.assertRaises(calendar.CalendarioIncompleto):
+                        self.save(db, [siguiente])
+
+    def test_invalid_historical_final_returns_to_pending_and_allows_next_scores(self):
+        partido = self.make_match()
         corregido = {**partido, "es_resultado": True, "marcador_local": 74, "marcador_visitante": 67}
-        self.assertTrue(self.save(db, [corregido]))
-        self.assertEqual(db.written[0]["marcador_local"], 74)
+        for ml, mv in [(None, None), (64, None), (-1, 23), (True, 16)]:
+            db = CalendarDatabase([{**self.previous(partido, state="finalizado"), "marcador_local": ml, "marcador_visitante": mv}])
+            self.save(db, [partido, {**corregido, "visitante": "CB Nuevo"}])
+            self.assertEqual((db.written[0]["estado"], db.written[0]["marcador_local"]), ("proximo", None))
+            self.assertEqual(db.written[1]["marcador_local"], 74)
+
+    def test_mismatch_in_historical_teams_preserves_row_and_never_reverses_an_unrelated_score(self):
+        partido = self.make_match()
+        anterior = {**self.previous(partido, state="finalizado"), "visitante": "Puerto",
+                    "marcador_local": 64, "marcador_visitante": 61}
+        db = CalendarDatabase([anterior])
+        nuevo = {**self.make_match("Jerez"), "es_resultado": True, "marcador_local": 53, "marcador_visitante": 51}
+        self.save(db, [partido, nuevo])
+        self.assertEqual([fila["visitante"] for fila in db.written], ["Jerez"])
+        self.assertFalse(any(q.deleted and q.table == "matches" for q in db.queries))
+        self.assertNotEqual(db.stored_hash, calendar._hash_partidos([partido, nuevo]))
+
+    def test_missing_historical_score_preserves_its_id_and_allows_new_scores_in_same_group(self):
+        primero = self.make_match()
+        clave = build_match_key(primero["fecha"], primero["local"], primero["visitante"], "Junior")
+        anterior = {**primero, "match_key": clave, "estado": "finalizado", "es_resultado": True,
+                    "marcador_local": 53, "marcador_visitante": 41}
+        nuevo = {**self.make_match("CB Puerto"), "es_resultado": True,
+                 "marcador_local": 61, "marcador_visitante": 60}
+        omitido = {**primero, "visitante": primero["local"], "local": primero["visitante"]}
+        db = CalendarDatabase([anterior])
+        with patch.object(calendar, "calcular_clasificacion", wraps=calendar.calcular_clasificacion) as clasificar:
+            self.save(db, [omitido, nuevo])
+        conservado, recibido = db.written
+        self.assertEqual((conservado["match_key"], conservado["marcador_local"], conservado["marcador_visitante"]),
+                         (clave, 41, 53))
+        self.assertEqual((recibido["marcador_local"], recibido["marcador_visitante"]), (61, 60))
+        resumen = calendar.calcular_clasificacion(*clasificar.call_args.args)["clasificacion"]
+        adesa = next(fila for fila in resumen if fila["equipo"] == "ADESA 80")
+        self.assertEqual((adesa["partidos_ganados"], adesa["puntos_favor"]), (2, 114))
+
+    def test_unconfirmed_zero_remains_pending_until_explicitly_finished(self):
+        fila = {**self.make_match(), "es_resultado": True, "marcador_local": 0, "marcador_visitante": 0}
+        db = CalendarDatabase([])
+        self.save(db, [fila])
+        pendiente = db.written[0]
+        self.assertEqual((pendiente["estado"], pendiente["marcador_local"]), ("proximo", None))
+        confirmado = {**fila, "finalizado_explicito": True}
+        self.assertNotEqual(calendar._hash_partidos([fila]), calendar._hash_partidos([confirmado]))
+        db = CalendarDatabase([pendiente])
+        self.save(db, [confirmado])
+        final = db.written[0]
+        self.assertEqual((final["estado"], final["marcador_local"], final["marcador_visitante"]), ("finalizado", 0, 0))
+        db = CalendarDatabase([final])
+        self.save(db, [self.make_match()])
+        conservado = db.written[0]
+        self.assertEqual((conservado["estado"], conservado["marcador_local"], conservado["marcador_visitante"]), ("finalizado", 0, 0))
+
+    def test_conflicting_rows_do_not_overwrite_results_or_count_an_encounter_twice(self):
+        primero = {**self.make_match(), "es_resultado": True, "marcador_local": 68, "marcador_visitante": 59}
+        db = CalendarDatabase([])
+        with self.assertRaisesRegex(calendar.CalendarioIncompleto, "contradictorios"):
+            self.save(db, [primero, {**primero, "marcador_visitante": 61}])
+        self.assertEqual(db.events, [])
+        with patch.object(calendar, "calcular_clasificacion", wraps=calendar.calcular_clasificacion) as clasificar:
+            self.save(db, [primero, dict(primero)])
+        self.assertEqual(len(db.written), 1)
+        self.assertEqual(len(clasificar.call_args.args[0]), 1)
 
     def test_un_provisional_no_se_publica_ni_puntua_y_se_detecta_el_cierre_posterior(self):
         for ml, mv, estado in ((0, 0, ""), (60, 42, "En curso")):

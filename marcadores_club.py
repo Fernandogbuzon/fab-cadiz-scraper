@@ -11,13 +11,14 @@ import re
 import sys
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urlencode, urljoin, urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
+from scraper_config import cargar_config, limites_temporada
 from agenda_club import AgendaClub
 from fab_navegacion import FuenteRestringida, abrir_pagina, comprobar_acceso, comprobar_verificacion, enviar_postback
 from pausa_fab import registrar_restriccion
-from scraper_common import es_equipo_del_club, extraer_partidos_pagina, fecha_iso, sin_resultado_definitivo, slugify
+from scraper_common import es_equipo_del_club, extraer_partidos_pagina, fecha_iso, jornada_compatible, marcador_confirmado, sin_resultado_definitivo, slugify
 from scraper_schedule import MADRID, utc_now
 
 ENDPOINT = "https://adesa80.com/api/jobs/marcadores-fab"
@@ -29,12 +30,15 @@ class SinRedirecciones(HTTPRedirectHandler):
         return None  # El token de publicación sólo se envía al endpoint configurado.
 
 
-def api_club(datos=None, *, agenda=False):
+def api_club(datos=None, *, temporada=None, agenda=False):
     token = os.environ.get("FAB_MARCADORES_TOKEN")
     if not token:
         raise ValueError("Falta FAB_MARCADORES_TOKEN")
     cuerpo = None if datos is None else json.dumps(datos).encode("utf-8")
-    url = ENDPOINT + "?agenda=1" if agenda else ENDPOINT
+    parametros = {"temporada": temporada} if temporada is not None else {}
+    if agenda:
+        parametros["agenda"] = "1"
+    url = ENDPOINT + "?" + urlencode(parametros) if parametros else ENDPOINT
     peticion = Request(url, data=cuerpo, headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     with build_opener(SinRedirecciones()).open(peticion, timeout=30) as respuesta:
         return json.load(respuesta)
@@ -56,15 +60,18 @@ def leer_ficha_club(url, club):
             and re.fullmatch(r"/cadiz/resultados-club-\d+/[^/]+", forma.path)
             and not forma.query and not forma.fragment):
         raise ValueError(f"URL de ficha FAB no válida: {url}")
+    return extraer_ficha_club(leer_html_fab(url), club)
+
+
+def leer_html_fab(url):
     try:
         with build_opener(SinRedirecciones()).open(url, timeout=30) as respuesta:
             comprobar_respuesta(respuesta, url)
-            pagina = respuesta.read().decode(respuesta.headers.get_content_charset() or "utf-8")
+            return respuesta.read().decode(respuesta.headers.get_content_charset() or "utf-8")
     except HTTPError as error:
         with error:
             comprobar_respuesta(error, url)
         raise
-    return extraer_ficha_club(pagina, club)
 
 
 def estados_fila(fila):
@@ -73,12 +80,16 @@ def estados_fila(fila):
     return {(e if isinstance(e, str) else e.text_content()).strip().casefold() for e in elementos}
 
 
+def comprobar_documento_fab(documento):
+    comprobar_verificacion(documento.xpath("string(//title)"),
+                           documento.xpath("boolean(//form[@id='challenge-form'] | //*[@id='challenge-running'])"))
+
+
 def extraer_ficha_club(pagina, club, *, copia_manual=False):
     from lxml import html
     documento = html.fromstring(pagina, parser=html.HTMLParser(no_network=True))
     if not copia_manual:
-        comprobar_verificacion(documento.xpath("string(//title)"),
-                               documento.xpath("boolean(//form[@id='challenge-form'] | //*[@id='challenge-running'])"))
+        comprobar_documento_fab(documento)
     if copia_manual:
         ids = documento.xpath("//@id")
         if len(set(ids)) != len(ids):
@@ -177,17 +188,6 @@ def clave_partido(partido):
     return fecha_iso(partido["fecha"]), local, visitante
 
 
-def jornada_compatible(candidato, fila):
-    a, b = candidato.get("jornada"), fila.get("jornada")
-    if not a or not b:
-        return True
-    patron = r"\bjornada\s*(?:n[º°o.]?\s*)?(\d{1,3})\b"
-    numeros = [re.search(patron, texto, re.I) for texto in (a, b)]
-    if all(numeros):
-        return int(numeros[0][1]) == int(numeros[1][1])
-    return slugify(a) == slugify(b)
-
-
 def turno_actual():
     ahora = datetime.now(MADRID)
     return ahora.date().toordinal() * 4 + sum(ahora.hour >= hora for hora in (9, 13, 17, 21)) - 1
@@ -203,6 +203,10 @@ def entregar_coincidencias(candidatos, filas, fuente, publicar, errores):
     for candidato in candidatos:
         clave = clave_partido(candidato)
         coincidencias = por_partido.get(clave, [])
+        if len(coincidencias) > 1 and candidato.get("jornada") and all(f.get("jornada") for f in coincidencias):
+            misma_jornada = [f for f in coincidencias if jornada_compatible(candidato, f)]
+            if len(misma_jornada) == 1:
+                coincidencias = misma_jornada
         if not all(clave) or repeticiones[clave] > 1 or len(coincidencias) > 1:
             errores.append(f"Identidad ambigua o incompleta para {candidato['id']}")
             continue
@@ -214,14 +218,10 @@ def entregar_coincidencias(candidatos, filas, fuente, publicar, errores):
             errores.append(f"Jornada diferente para {candidato['id']}")
             continue
         local, visitante = fila["marcador_local"], fila["marcador_visitante"]
-        if not fila["es_resultado"] or not all(type(v) is int and 0 <= v <= 999 for v in (local, visitante)):
+        if not marcador_confirmado(fila):
             sin_confirmar.append(candidato)
             continue
-        if local == visitante == 0 and not fila.get("finalizado_explicito"):
-            print(f"{candidato['id']}: 0–0 sin cierre acreditado en la fila de la FAB")
-            sin_confirmar.append(candidato)
-            continue
-        resultado = {k: candidato[k] for k in ("id", "group_id", "fecha", "local", "visitante")}
+        resultado = {k: candidato[k] for k in ("id", "group_id", "fecha", "local", "visitante", "temporada")}
         resultado.update(marcador_local=local, marcador_visitante=visitante, fuente=fuente)
         try:
             if publicar({"resultados": [resultado]}).get("guardados") != 1:
@@ -233,29 +233,56 @@ def entregar_coincidencias(candidatos, filas, fuente, publicar, errores):
     return guardados, sin_confirmar
 
 
+def identidad_competicion(url):
+    forma = urlsplit(url)
+    if forma.scheme == "https" and forma.netloc == "www.andaluzabaloncesto.org" and not forma.query and not forma.fragment:
+        ruta = re.fullmatch(r"/cadiz/delegacion-competicion-([0-9]+)/([^/]+)/?", forma.path)
+        if ruta:
+            return ruta[1], slugify(unquote(ruta[2]))
+    return None
+
+
+def leer_indice_competiciones():
+    from lxml import html
+    indice = "https://www.andaluzabaloncesto.org/cadiz/"
+    documento = html.fromstring(leer_html_fab(indice))
+    comprobar_documento_fab(documento)
+    urls = defaultdict(set)
+    for enlace in documento.xpath('//a[contains(@href, "delegacion-competicion-")]'):
+        url = urljoin(indice, enlace.get("href")).rstrip("/")
+        identidad = identidad_competicion(url)
+        if identidad:
+            for nombre in (identidad[1], slugify(enlace.text_content())):
+                if nombre:
+                    urls[nombre].add(url)
+    if not urls:
+        raise ValueError("El índice de la FAB no contiene competiciones")
+    return urls
+
+
 async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=False, agenda=None):
-    urls = defaultdict(list)
+    urls = defaultdict(set)
     for url in config["competitions"]:
-        forma = urlsplit(url)
-        if forma.scheme == "https" and forma.netloc == "www.andaluzabaloncesto.org" and re.fullmatch(
-            r"/cadiz/delegacion-competicion-\d+/[^/]+", forma.path
-        ) and not forma.query and not forma.fragment:
-            urls[slugify(unquote(forma.path.split("/")[-1]))].append(url)
+        identidad = identidad_competicion(url)
+        if identidad:
+            urls[identidad[1]].add(url)
+    descubrir = config.get("discover_club_competitions", False)
     grupos = defaultdict(list)
     errores = []
     for p in partidos:
-        competicion = urls.get(slugify(p["competicion"]), [])
-        if (len(competicion) != 1 or p["temporada"] != config["season"]
+        contexto = tuple(slugify(p[campo]) for campo in ("competicion", "categoria", "fase", "grupo"))
+        if (not all(contexto) or (not descubrir and len(urls.get(contexto[0], ())) != 1) or p["temporada"] != config["season"]
                 or not any(es_equipo_del_club(p[lado], config["team_name"]) for lado in ("local", "visitante"))):
             errores.append(f"Partido {p['id']} sin correspondencia con el club y la competición configurados")
             continue
-        grupos[competicion[0], p["categoria"], p["fase"], p["grupo"]].append(p)
+        grupos[contexto].append(p)
 
     ficha = config.get("club_results_url")
-    por_grupo = {}
+    por_contexto = defaultdict(dict)
     if ficha and grupos:
         try:
-            por_grupo = leer_ficha_club(ficha, config["team_name"])
+            for (id_comp, *filtros), filas in leer_ficha_club(ficha, config["team_name"]).items():
+                por_contexto[tuple(filtros)][id_comp] = filas
         except FuenteRestringida:
             raise
         except Exception as error:
@@ -271,24 +298,44 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=
         if len({p["group_id"] for p in candidatos}) != 1:
             errores.append(f"{contexto}: varios grupos de CLUB tienen el mismo contexto federativo")
             continue
-        if ficha:
-            url, categoria, fase, grupo = contexto
-            ruta = urlsplit(url).path.split("/")
-            referencia = (ruta[-2].removeprefix("delegacion-competicion-"), slugify(unquote(ruta[-1])),
-                          slugify(categoria), slugify(fase), slugify(grupo))
-            entregados, candidatos = entregar_coincidencias(candidatos, por_grupo.get(referencia, []), ficha, publicar, errores)
+        coincidencias = por_contexto.get(contexto, {})
+        if not descubrir:
+            ids = {identidad_competicion(url)[0] for url in urls[contexto[0]]}
+            coincidencias = {id_comp: filas for id_comp, filas in coincidencias.items() if id_comp in ids}
+        if len(coincidencias) > 1:
+            errores.append(f"{contexto}: varias competiciones en la ficha FAB")
+            continue
+        if coincidencias:
+            filas = next(iter(coincidencias.values()))
+            entregados, candidatos = entregar_coincidencias(candidatos, filas, ficha, publicar, errores)
             guardados += entregados
         if candidatos and not solo_ficha:
             pendientes[contexto] = candidatos
 
+    vigentes = {}
+    if pendientes and descubrir:
+        try:
+            vigentes = leer_indice_competiciones()
+        except FuenteRestringida:
+            raise
+        except Exception as error:
+            print(f"No se pudo leer el índice de competiciones de la FAB. Se comprobarán las URL configuradas. {error}")
     orden = sorted(pendientes)
     if orden:
         inicio = (turno_actual() if turno is None else turno) % len(orden)
         orden = (orden[inicio:] + orden[:inicio])[:MAX_GRUPOS]
     for contexto in orden:
         candidatos = pendientes[contexto]
+        opciones = vigentes.get(contexto[0]) or urls.get(contexto[0], set())
+        if descubrir and contexto in por_contexto:
+            opciones = {url for url in opciones if identidad_competicion(url)[0] in por_contexto[contexto]}
+        if len(opciones) != 1:
+            errores.append(f"{contexto}: falta una URL individual inequívoca en la FAB")
+            continue
+        url = next(iter(opciones))
+        primero = candidatos[0]
         try:
-            filas = await leer(*contexto)
+            filas = await leer(url, primero["categoria"], primero["fase"], primero["grupo"])
             if not filas:
                 raise ValueError("La FAB no devolvió partidos para este grupo")
         except FuenteRestringida as error:
@@ -297,7 +344,7 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=
         except Exception as error:
             errores.append(f"{contexto}: {error}")
             continue
-        entregados, sin_confirmar = entregar_coincidencias(candidatos, filas, contexto[0], publicar, errores)
+        entregados, sin_confirmar = entregar_coincidencias(candidatos, filas, url, publicar, errores)
         guardados += entregados
         for candidato in sin_confirmar:
             print(f"{candidato['id']}: sin marcador confirmado en el grupo consultado")
@@ -310,10 +357,15 @@ async def abrir_navegador(pw):
     return await pw.chromium.launch(channel=os.environ.get("FAB_CANAL_NAVEGADOR"))
 
 
-async def main(comprobar=False):
+async def main(comprobar=False, *, temporada=None):
+    config = cargar_config()
+    curso_actual = temporada is None or temporada == config["season"]
+    if temporada is not None:
+        limites_temporada(temporada)
+        config = {**config, "season": temporada}
     rapido = os.environ.get("FAB_RITMO_CLUB") == "rapido"
     ruta_agenda = os.environ.get("FAB_ESTADO_CLUB")
-    agenda = AgendaClub(ruta_agenda) if ruta_agenda else None
+    agenda = AgendaClub(ruta_agenda) if ruta_agenda and curso_actual else None
     ahora = utc_now()
     archivo = os.environ.get("FAB_PENDIENTES_ARCHIVO")
     if rapido and (agenda is None or not agenda.activos(ahora)):
@@ -335,7 +387,7 @@ async def main(comprobar=False):
                 agenda.actualizar(api_club(agenda=True), ahora)
             except (OSError, ValueError) as error:
                 print(f"No se pudo renovar la agenda rápida. Continúa la recuperación general. {error}")
-        partidos = api_club()["partidos"]
+        partidos = api_club(temporada=config["season"])["partidos"]
     if not isinstance(partidos, list):
         raise ValueError("Respuesta de CLUB sin lista de partidos")
     if rapido and agenda is not None:
@@ -344,6 +396,7 @@ async def main(comprobar=False):
         print(f"{len(partidos)} partidos pendientes en CLUB")
         if os.environ.get("GITHUB_OUTPUT"):
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as salida:
+                salida.write(f"temporada={config['season']}\n")
                 if partidos and os.environ.get("RUNNER_TEMP"):
                     # NamedTemporaryFile crea un archivo privado y único para esta ejecución.
                     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.environ["RUNNER_TEMP"],
@@ -355,7 +408,6 @@ async def main(comprobar=False):
     if not partidos:
         print("CLUB no tiene marcadores pendientes en la ventana de recuperación.")
         return
-    config = json.loads(Path(__file__).with_name("team_config.json").read_text(encoding="utf-8"))
     async with AsyncExitStack() as recursos:
         pagina = None
 
@@ -388,7 +440,10 @@ async def main(comprobar=False):
 if __name__ == "__main__":
     argumentos = argparse.ArgumentParser(description=__doc__)
     argumentos.add_argument("--comprobar", action="store_true", help="Sólo leer los candidatos de CLUB")
+    argumentos.add_argument("--temporada", default=os.environ.get("FAB_TEMPORADA") or None,
+                            help="Temporada del calendario de CLUB en formato YYYY-YYYY")
+    opciones = argumentos.parse_args()
     try:
-        asyncio.run(main(argumentos.parse_args().comprobar))
+        asyncio.run(main(opciones.comprobar, temporada=opciones.temporada))
     except Exception as error:
         sys.exit(f"Recuperación de marcadores incompleta: {error}")

@@ -2,7 +2,8 @@
   "_comment": "Copia este archivo como team_config.json y ajústalo a tu equipo",
   "team_name": "NOMBRE DE TU EQUIPO",
   "team_slug": "nombre-de-tu-equipo",
-  "season": "2026-2027",
+  "season": "auto",
+  "competition_season_overrides": {},
   "province": "cadiz",
   "province_base_url": "https://www.andaluzabaloncesto.org/cadiz",
 
