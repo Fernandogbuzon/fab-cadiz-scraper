@@ -16,7 +16,7 @@ from urllib.request import build_opener, HTTPRedirectHandler, Request
 
 from agenda_club import AgendaClub
 from pausa_fab import registrar_restriccion
-from scraper_common import es_equipo_del_club, extraer_partidos_pagina, fecha_iso, slugify
+from scraper_common import es_equipo_del_club, extraer_partidos_pagina, fecha_iso, sin_resultado_definitivo, slugify
 from scraper_schedule import MADRID, utc_now
 
 ENDPOINT = "https://adesa80.com/api/jobs/marcadores-fab"
@@ -77,12 +77,6 @@ def estados_fila(fila):
     elementos = fila.xpath('descendant-or-self::*/@data-estado | descendant-or-self::*/@aria-label | '
                            'descendant-or-self::*/@title | descendant-or-self::*[contains(concat(" ",normalize-space(@class)," ")," estado ")]')
     return {(e if isinstance(e, str) else e.text_content()).strip().casefold() for e in elementos}
-
-
-def sin_resultado_definitivo(estados):
-    patron = (r"^(?:estado\s*:\s*)?(?:(?:partido|encuentro)\s+)?"
-              r"(?:cancelad[oa]|aplazad[oa]|suspendid[oa]|en juego|en curso|en directo|descanso|resultado provisional)\b")
-    return any(re.match(patron, re.sub(r"[-_]+", " ", estado)) for estado in estados)
 
 
 def extraer_ficha_club(pagina, club, *, copia_manual=False):

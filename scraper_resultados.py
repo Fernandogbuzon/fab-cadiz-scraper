@@ -35,7 +35,7 @@ from typing import Optional
 from dotenv import load_dotenv
 from scraper_common import (
     build_lookup_key, es_equipo_del_club, extraer_partidos_pagina, fecha_iso,
-    fecha_key, parse_fecha_hora, slugify as _shared_slugify,
+    fecha_key, marcador_confirmado, parse_fecha_hora, slugify as _shared_slugify,
 )
 from scraper_schedule import MADRID, pending_matches, utc_now
 from scraper_precheck import load_context
@@ -644,7 +644,7 @@ def actualizar_supabase_resultados(partidos_web: list[dict], group_id: str = Non
     if not group_id and not competition_id:
         raise ValueError("Los resultados deben acotarse a un grupo o competición")
 
-    con_resultado = [pw for pw in partidos_web if pw.get("es_resultado")]
+    con_resultado = [pw for pw in partidos_web if marcador_confirmado(pw)]
     if not con_resultado:
         return set()
 

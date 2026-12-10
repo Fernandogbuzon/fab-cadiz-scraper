@@ -46,8 +46,10 @@ from scraper_precheck import CentralRestringida
 from scraper_common import (
     build_stable_match_key,
     competition_storage_slug,
+    con_marcador_validado,
     es_equipo_del_club,
     extraer_partidos_pagina,
+    marcador_confirmado,
     seasonal_match_key,
     fecha_iso,
     slugify as _shared_slugify,
@@ -381,16 +383,13 @@ def agrupar_por_equipo(partidos: list[dict]) -> dict[str, list[dict]]:
 
 
 def calcular_clasificacion(partidos: list[dict], cat: str, fase: str, grupo: str, competicion_nombre: str = "") -> dict:
+    partidos = [p for p in partidos if marcador_confirmado(p)]
     stats: dict[str, dict] = {}
     for p in partidos:
-        if not p["es_resultado"]:
-            continue
         loc, vis = p["local"], p["visitante"]
         if "DESCANSA" in loc or "DESCANSA" in vis:
             continue
         ml, mv = p["marcador_local"], p["marcador_visitante"]
-        if ml is None or mv is None:
-            continue
 
         for eq in (loc, vis):
             if eq not in stats:
@@ -437,14 +436,10 @@ def calcular_clasificacion(partidos: list[dict], cat: str, fase: str, grupo: str
             # Acumular stats sólo entre equipos del grupo
             h2h: dict[str, dict] = {eq["equipo"]: {"wins": 0, "pf": 0, "pc": 0} for eq in grupo}
             for p in partidos:
-                if not p["es_resultado"]:
-                    continue
                 loc, vis = p["local"], p["visitante"]
                 if loc not in nombres_grupo or vis not in nombres_grupo:
                     continue
                 ml, mv = p["marcador_local"], p["marcador_visitante"]
-                if ml is None or mv is None:
-                    continue
                 h2h[loc]["pf"] += ml; h2h[loc]["pc"] += mv
                 h2h[vis]["pf"] += mv; h2h[vis]["pc"] += ml
                 if ml > mv:
@@ -572,7 +567,7 @@ def _hash_partidos(partidos: list[dict]) -> str:
     """Hash SHA-256 reproducible de los partidos de un grupo para detectar cambios."""
     key_fields = ["jornada", "fecha", "local", "visitante", "marcador_local", "marcador_visitante", "hora", "pabellon"]
     normalized = sorted(
-        [{k: p.get(k) for k in key_fields} for p in partidos],
+        [{k: p.get(k) for k in key_fields} for p in map(con_marcador_validado, partidos)],
         key=lambda p: (p.get("fecha", ""), p.get("local", ""), p.get("visitante", ""))
     )
     # Version 2 invalidates hashes recorded before writes finished in older runs.
@@ -807,7 +802,7 @@ def guardar_supabase(
 
     # 4. Partidos – upsert por match_key (dedup por match_key para evitar error 21000)
     matches_dict = {}
-    for p in jugables:
+    for p in map(con_marcador_validado, jugables):
         loc = p.get("local", "").strip()
         vis = p.get("visitante", "").strip()
 

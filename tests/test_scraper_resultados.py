@@ -206,6 +206,17 @@ class ResultWriteTests(unittest.TestCase):
             self.assertEqual(scraper.actualizar_supabase_resultados([web_match()], group_id="group-a"), set())
         self.assertEqual(db.operations, [])
 
+    def test_solo_publica_ceros_con_cierre_y_tanteos_definitivos(self):
+        cero = {**web_match(True), "marcador_local": 0, "marcador_visitante": 0}
+        db = MemorySupabase({"matches": [self.pending_db_row()]})
+        with patch.object(scraper, "get_supabase", return_value=db):
+            for fila in (cero, {**cero, "finalizado_explicito": True, "estado": "suspendido"},
+                         {**web_match(True), "estado": "Provisional"}, {**web_match(True), "marcador_local": True}):
+                self.assertEqual(scraper.actualizar_supabase_resultados([fila], group_id="group-a"), set())
+            self.assertEqual(db.operations, [])
+            self.assertEqual(scraper.actualizar_supabase_resultados([{**cero, "finalizado_explicito": True}],
+                                                                   group_id="group-a"), {"match-a"})
+
     def test_result_upsert_preserves_required_insert_fields_before_on_conflict(self):
         original = self.pending_db_row()
         db = MemorySupabase({"matches": [original]}, strict_matches=True)

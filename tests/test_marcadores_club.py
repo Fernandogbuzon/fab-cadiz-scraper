@@ -326,3 +326,40 @@ class CalendarioEnNavegador(unittest.IsolatedAsyncioTestCase):
                     await extraer_partidos_pagina(pagina)
             finally:
                 await navegador.close()
+
+    async def test_estados_del_partido_se_leen_solo_de_su_fila(self):
+        from playwright.async_api import async_playwright
+        from scraper_common import extraer_partidos_pagina
+
+        casos = [
+            ('data-estado="Estado:En juego"', '', 22, 18, False),
+            ('', '<td><i aria-label="Encuentro suspendido"></i></td>', 52, 48, False),
+            ('class="estado-en-directo"', '', 19, 7, False),
+            ('', '<td><i class="estado-partido">Marcador parcial</i></td>', 33, 25, False),
+            ('', '<td>Marcador provisional</td>', 13, 11, False),
+            ('', '<td class="estado">Partido aplazado</td>', 23, 55, False),
+            ('data-estado="Finalizado"', '<td><i title="Cancelado"></i></td>', 0, 0, False),
+            ('', '', 0, 0, False),
+            ('', '<td class="estado">Resultado final</td>', 0, 0, True),
+            ('title="Estado: finalizado"', '', 0, 0, True),
+            ('', '', 0, 20, True),
+        ]
+        filas = ''.join(f'<tr {atributo}><td>Local</td><td>{ml}</td><td>{mv}</td><td>Visitante</td>'
+                        f'<td><strong>10/12/2026</strong></td><td>Municipal</td>{extra}</tr>'
+                        for atributo, extra, ml, mv, _ in casos)
+        async with async_playwright() as pw:
+            navegador = await club.abrir_navegador(pw)
+            try:
+                pagina = await navegador.new_page()
+                await pagina.set_content('<div id="calendario"><header class="nombre_tabla"><h5>Jornada 1</h5>'
+                                         '</header><div class="table-responsive"><table>' + filas + '</table></div></div>')
+                partidos = await extraer_partidos_pagina(pagina)
+            finally:
+                await navegador.close()
+        self.assertEqual(len(partidos), len(casos))
+        for partido, (atributo, extra, ml, mv, confirmado) in zip(partidos, casos):
+            with self.subTest(atributo=atributo, extra=extra):
+                self.assertEqual(partido["es_resultado"], confirmado)
+                self.assertEqual((partido["marcador_local"], partido["marcador_visitante"]),
+                                 (ml, mv) if confirmado else (None, None))
+                self.assertEqual(partido.get("finalizado_explicito", False), confirmado and ml == mv == 0)

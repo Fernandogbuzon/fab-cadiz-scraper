@@ -234,6 +234,22 @@ class CalendarRetryTests(unittest.TestCase):
         self.assertTrue(self.save(db, [corregido]))
         self.assertEqual(db.written[0]["marcador_local"], 74)
 
+    def test_un_provisional_no_se_publica_ni_puntua_y_se_detecta_el_cierre_posterior(self):
+        for ml, mv, estado in ((0, 0, ""), (60, 42, "En curso")):
+            with self.subTest(ml=ml, mv=mv):
+                pendiente = {**self.make_match(), "marcador_local": ml, "marcador_visitante": mv,
+                             "es_resultado": True, "estado": estado}
+                final = {**pendiente, "estado": "finalizado", "finalizado_explicito": True}
+                db = CalendarDatabase([])
+                self.save(db, [pendiente])
+                self.assertEqual((db.written[0]["marcador_local"], db.written[0]["marcador_visitante"],
+                                  db.written[0]["es_resultado"], db.written[0]["estado"]), (None, None, False, "proximo"))
+                self.assertEqual(calendar.calcular_clasificacion([pendiente], "Junior", "Regular", "A")["clasificacion"], [])
+                self.assertNotEqual(calendar._hash_partidos([pendiente]), calendar._hash_partidos([final]))
+                self.save(db, [final])
+                self.assertEqual((db.written[0]["marcador_local"], db.written[0]["marcador_visitante"],
+                                  db.written[0]["es_resultado"], db.written[0]["estado"]), (ml, mv, True, "finalizado"))
+
     def test_hash_comparison_is_read_only_and_scoped_to_the_group(self):
         database = CalendarDatabase([])
         database.stored_hash = "previous-hash"
