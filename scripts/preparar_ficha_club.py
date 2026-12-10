@@ -10,7 +10,7 @@ from lxml import html
 RAIZ = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(RAIZ))
-from copia_ficha_club import MAX_BYTES_COPIA
+from copia_ficha_club import MAX_BYTES_COPIA, preparar_lote
 from marcadores_club import estados_fila, extraer_ficha_club, sin_resultado_definitivo
 from scraper_common import es_equipo_del_club, fecha_iso
 
@@ -35,6 +35,14 @@ def preparar_ficha(pagina, fechas, club):
 
     documento = html.fromstring(pagina)
     calendario = documento.get_element_by_id("calendarios")
+    fragmento = recortar_filas(documento, calendario.xpath('.//table/tbody/tr'), dias, club)
+    if extraer_ficha_club(fragmento.decode("utf-8"), club, copia_manual=True) != esperados:
+        raise ValueError("El fragmento no conserva la identidad y los resultados de la ficha original.")
+    return fragmento
+
+
+def recortar_filas(documento, filas, dias, club):
+    calendario = documento.get_element_by_id("calendarios")
     conservar, textos, atributos = set(), {}, {}
 
     def incluir(nodo, texto=None):
@@ -48,7 +56,7 @@ def preparar_ficha(pagina, fechas, club):
     titulo = documento.xpath('//article[contains(concat(" ",normalize-space(@class)," "), " tarjetas_equipos ")]/header/h5')[0]
     incluir(titulo, titulo.text_content())
     atributos[titulo.getparent().getparent()] = {"class": "tarjetas_equipos"}
-    for fila in calendario.xpath('.//table/tbody/tr'):
+    for fila in filas:
         celdas = fila.findall("td")
         if len(celdas) != 6:
             continue
@@ -109,9 +117,40 @@ def preparar_ficha(pagina, fechas, club):
     fragmento = html.tostring(recorte, encoding="utf-8", method="html")
     if len(fragmento) > MAX_BYTES_COPIA:
         raise ValueError(f"El fragmento supera {MAX_BYTES_COPIA} bytes; selecciona menos fechas.")
-    if extraer_ficha_club(fragmento.decode("utf-8"), club, copia_manual=True) != esperados:
-        raise ValueError("El fragmento no conserva la identidad y los resultados de la ficha original.")
     return fragmento
+
+
+def guardar_confirmados_d1(confirmados, config, carpeta):
+    """Conservar sólo filas oficiales que CLUB confirmó, revalidando el fragmento como en el modo manual."""
+    carpeta.mkdir(mode=0o700, exist_ok=False)
+    pendientes = [confirmados[i:i + 64] for i in range(0, len(confirmados), 64)]
+    archivos = 0
+    incompletos = 0
+    while pendientes:
+        lote = pendientes.pop()
+        try:
+            nodos = [fila["fila_html"] for _, fila, _ in lote]
+            dias = {fecha_iso(p["fecha"]) for p, _, _ in lote}
+            fragmento = recortar_filas(nodos[0].getroottree().getroot(), nodos, dias, config["team_name"])
+            recibos, omitidos = preparar_lote(fragmento.decode("utf-8"), [p for p, _, _ in lote], config, incluir_cierre=True)
+            esperados = {r["id"]: dict(r, finalizado_explicito=f["finalizado_explicito"]) for _, f, r in lote}
+            if omitidos or len(recibos) != len(lote) or {r["id"]: r for r in recibos} != esperados:
+                raise ValueError("El fragmento no conserva las confirmaciones de CLUB.")
+        except ValueError:
+            # Un lote demasiado grande se puede despachar por partes con el mismo límite de 40.000 bytes.
+            if len(lote) == 1:
+                incompletos += 1
+                print(f"{lote[0][0]['id']}: D1 necesita una ficha válida para este marcador.")
+            else:
+                mitad = len(lote) // 2
+                pendientes.extend((lote[mitad:], lote[:mitad]))
+            continue
+        archivos += 1
+        temporal = carpeta / "preparando.tmp"
+        temporal.write_bytes(fragmento)
+        temporal.replace(carpeta / f"ficha-{archivos:03}.html")
+    if incompletos:
+        raise ValueError("Quedan confirmaciones que requieren revisar la ficha oficial.")
 
 
 def main():

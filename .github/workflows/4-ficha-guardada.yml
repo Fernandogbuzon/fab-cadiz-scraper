@@ -6,6 +6,15 @@ on:
         description: "Fragmento HTML de la ficha oficial de ADESA (máximo 40.000 bytes)"
         required: true
         type: string
+      destino:
+        description: "Dónde comprobar o confirmar los marcadores de la ficha"
+        required: false
+        type: choice
+        default: club
+        options:
+          - club
+          - d1-comprobar
+          - d1-confirmar
 
 permissions:
   contents: read
@@ -27,6 +36,20 @@ jobs:
       - name: Preparar lector de HTML
         run: python -m pip install 'lxml>=5'
       - name: Validar la copia manual y confirmar los pendientes en CLUB
+        if: inputs.destino == 'club' || inputs.destino == ''
         env:
           FAB_MARCADORES_TOKEN: ${{ secrets.FAB_MARCADORES_TOKEN }}
         run: python copia_ficha_club.py
+      - name: Validar la ficha y cotejar los partidos en D1
+        if: inputs.destino == 'd1-comprobar' || inputs.destino == 'd1-confirmar'
+        env:
+          DESTINO: ${{ inputs.destino }}
+          FAB_D1_ACCOUNT_ID: ${{ vars.FAB_D1_ACCOUNT_ID }}
+          FAB_D1_DATABASE_ID: ${{ vars.FAB_D1_DATABASE_ID }}
+          FAB_D1_API_TOKEN: ${{ secrets.FAB_D1_API_TOKEN }}
+        run: |
+          if [[ "$DESTINO" == d1-comprobar ]]; then
+            python scripts/aplicar_ficha_d1.py --evento --solo-comprobar
+          else
+            python scripts/aplicar_ficha_d1.py --evento --exigir-coincidencias
+          fi

@@ -47,7 +47,7 @@ class Recuperacion(unittest.IsolatedAsyncioTestCase):
         guardar = guardar or Mock(return_value={"guardados": 1})
         with patch.object(club, "leer_ficha_club", return_value=club.extraer_ficha_club(documento, "ADESA 80")) as ficha:
             errores = await club.recuperar(partidos, {**CONFIG, "club_results_url": FICHA}, fuente, guardar, turno=0)
-            ficha.assert_called_once_with(FICHA, "ADESA 80")
+            ficha.assert_called_once_with(FICHA, "ADESA 80", conservar_nodos=False)
         return errores, fuente, guardar
 
     async def test_la_ficha_resuelve_sin_navegador_y_el_calendario_solo_busca_ausentes(self):
@@ -221,7 +221,7 @@ class Recuperacion(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(api.call_count, 2)
                             self.assertEqual(api.call_args_list[0].args, ())
                             self.assertEqual(api.call_args_list[1].args[0]["resultados"][0]["id"], PARTIDO["id"])
-                        ficha.assert_called_once_with(FICHA, "ADESA 80")
+                        ficha.assert_called_once_with(FICHA, "ADESA 80", conservar_nodos=False)
                         navegador.assert_not_awaited()
                     self.assertFalse(archivo.exists())
 

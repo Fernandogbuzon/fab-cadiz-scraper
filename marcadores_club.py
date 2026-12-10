@@ -50,7 +50,7 @@ def comprobar_respuesta(respuesta, url):
         raise RuntimeError(f"No se pudo verificar la página de la FAB (HTTP {estado})")
 
 
-def leer_ficha_club(url, club):
+def leer_ficha_club(url, club, *, conservar_nodos=False):
     forma = urlsplit(url)
     if not (forma.scheme == "https" and forma.netloc == "www.andaluzabaloncesto.org"
             and re.fullmatch(r"/cadiz/resultados-club-\d+/[^/]+", forma.path)
@@ -64,7 +64,7 @@ def leer_ficha_club(url, club):
         with error:
             comprobar_respuesta(error, url)
         raise
-    return extraer_ficha_club(pagina, club)
+    return extraer_ficha_club(pagina, club, conservar_nodos=conservar_nodos)
 
 
 def estados_fila(fila):
@@ -73,7 +73,7 @@ def estados_fila(fila):
     return {(e if isinstance(e, str) else e.text_content()).strip().casefold() for e in elementos}
 
 
-def extraer_ficha_club(pagina, club, *, copia_manual=False):
+def extraer_ficha_club(pagina, club, *, copia_manual=False, conservar_nodos=False):
     from lxml import html
     documento = html.fromstring(pagina, parser=html.HTMLParser(no_network=True))
     if not copia_manual:
@@ -126,10 +126,13 @@ def extraer_ficha_club(pagina, club, *, copia_manual=False):
                             raise ValueError("La copia incluye un marcador con un estado no definitivo.")
                         completos = False
                     cierre = bool(estados & {"finalizado", "partido finalizado", "resultado final"})
-                    filas.append(dict(local=local, visitante=visitante, fecha=celdas[4].xpath("string(strong/text()[1])").strip(),
-                                      jornada=jornada.xpath("string(h5)").strip(), es_resultado=completos,
-                                      marcador_local=int(ml) if completos else None, marcador_visitante=int(mv) if completos else None,
-                                      finalizado_explicito=cierre))
+                    partido = dict(local=local, visitante=visitante, fecha=celdas[4].xpath("string(strong/text()[1])").strip(),
+                                   jornada=jornada.xpath("string(h5)").strip(), es_resultado=completos,
+                                   marcador_local=int(ml) if completos else None, marcador_visitante=int(mv) if completos else None,
+                                   finalizado_explicito=cierre)
+                    if conservar_nodos and completos:
+                        partido["fila_html"] = fila
+                    filas.append(partido)
     if copia_manual and filas_leidas != len(documento.xpath("//tr[td]")):
         raise ValueError("Filas fuera del calendario validado.")
     if not grupos:
@@ -193,7 +196,7 @@ def turno_actual():
     return ahora.date().toordinal() * 4 + sum(ahora.hour >= hora for hora in (9, 13, 17, 21)) - 1
 
 
-def entregar_coincidencias(candidatos, filas, fuente, publicar, errores):
+def entregar_coincidencias(candidatos, filas, fuente, publicar, errores, *, confirmados_ficha=None):
     guardados = 0
     sin_confirmar = []
     por_partido = defaultdict(list)
@@ -227,13 +230,15 @@ def entregar_coincidencias(candidatos, filas, fuente, publicar, errores):
             if publicar({"resultados": [resultado]}).get("guardados") != 1:
                 raise ValueError("CLUB no ha confirmado la entrega")
             guardados += 1
+            if confirmados_ficha is not None:
+                confirmados_ficha.append((candidato, fila, resultado))
             print(f"{candidato['id']}: confirmado {local}–{visitante} en {fuente}")
         except Exception as error:
             errores.append(f"Error al entregar {candidato['id']}: {error}")
     return guardados, sin_confirmar
 
 
-async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=False, agenda=None):
+async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=False, agenda=None, carpeta_d1=None):
     urls = defaultdict(list)
     for url in config["competitions"]:
         forma = urlsplit(url)
@@ -253,9 +258,10 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=
 
     ficha = config.get("club_results_url")
     por_grupo = {}
+    confirmados_ficha = [] if carpeta_d1 is not None else None
     if ficha and grupos:
         try:
-            por_grupo = leer_ficha_club(ficha, config["team_name"])
+            por_grupo = leer_ficha_club(ficha, config["team_name"], conservar_nodos=carpeta_d1 is not None)
         except FuenteRestringida:
             raise
         except Exception as error:
@@ -276,10 +282,25 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=
             ruta = urlsplit(url).path.split("/")
             referencia = (ruta[-2].removeprefix("delegacion-competicion-"), slugify(unquote(ruta[-1])),
                           slugify(categoria), slugify(fase), slugify(grupo))
-            entregados, candidatos = entregar_coincidencias(candidatos, por_grupo.get(referencia, []), ficha, publicar, errores)
+            entregados, candidatos = entregar_coincidencias(candidatos, por_grupo.get(referencia, []), ficha, publicar,
+                                                           errores, confirmados_ficha=confirmados_ficha)
             guardados += entregados
         if candidatos and not solo_ficha:
             pendientes[contexto] = candidatos
+
+    if confirmados_ficha:
+        # Sólo la ficha tiene filas nativas reproducibles. Un fallo de D1 no altera la cola de CLUB.
+        try:
+            from scripts.preparar_ficha_club import guardar_confirmados_d1
+            guardar_confirmados_d1(confirmados_ficha, config, carpeta_d1)
+            estado_d1 = "listo"
+        except Exception:
+            # Los diagnósticos del parser pueden contener texto de la ficha original.
+            print("No se pudieron preparar todos los fragmentos públicos para D1.")
+            estado_d1 = "incompleto"
+        if os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as salida:
+                salida.write(f"d1={estado_d1}\n")
 
     orden = sorted(pendientes)
     if orden:
@@ -382,8 +403,14 @@ async def main(comprobar=False):
             return await leer_grupo(pagina, *contexto)
 
         try:
+            carpeta_d1 = None
+            if os.environ.get("FAB_D1_MARCADORES") == "1":
+                if os.environ.get("RUNNER_TEMP"):
+                    carpeta_d1 = Path(os.environ["RUNNER_TEMP"]) / "fab-d1-confirmados"
+                else:
+                    print("La entrega automática a D1 necesita el directorio temporal de Actions.")
             errores = await recuperar(partidos, config, leer, api_club, solo_ficha=ritmo in ("rapido", "reanudar"),
-                                      agenda=None if rapido else agenda)
+                                      agenda=None if rapido else agenda, carpeta_d1=carpeta_d1)
             for error in errores:
                 if isinstance(error, FuenteRestringida):
                     raise error
