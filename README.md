@@ -39,7 +39,8 @@ Los horarios de los workflows usan `timezone: Europe/Madrid`:
 | Calendario completo | Cada día a las **12:17** y **23:47** |
 | Detector ligero | Cada 10 minutos, de **07:07 a 01:57**, todos los días |
 | Navegador de resultados | Solo cuando el detector encuentra consultas vencidas |
-| Marcadores pendientes de ADESA en CLUB | Cada día a las **09:37**, **13:37**, **17:37** y **21:37**, hora de Madrid |
+| Recuperación general de CLUB | Cada día a las **09:37**, **13:37**, **17:37** y **21:37** |
+| Ficha de CLUB durante una jornada | Comprobación cada **15 minutos de 08:07 a 01:52**, si hay un partido en su ventana y acceso reciente a la ficha |
 
 La primera consulta espera hasta **hora publicada + `match_duration_hours`**
 (actualmente una hora). El comienzo del partido se deduce de su horario publicado;
@@ -50,18 +51,18 @@ Se filtran la temporada actual, el club configurado y la ventana reciente antes
 de descargar filas. `watch_all_clubs` amplía el seguimiento a todos los clubes.
 La paginación evita perder partidos cuando la API limita el tamaño de la respuesta.
 
-Tras una lectura correcta sin resultado, los intervalos nominales son:
-**10, 10, 10, 10, 20, 30, 60, 120 y 240 minutos**; el último se repite hasta un
-máximo de **11 consultas**, dentro de las **24 horas** siguientes al final estimado.
+Tras una lectura correcta sin resultado, CENTRAL espera diez minutos entre los
+primeros siete sondeos. Los siguientes intervalos son de 60, 150, 240 y 240 minutos.
+El límite son **11 consultas** dentro de las **24 horas** siguientes al final estimado.
 Los intervalos se calculan desde la última consulta, sin acumular intentos perdidos.
 Una tolerancia configurable de 180 segundos permite aprovechar el siguiente tick
 aunque la instalación o el navegador retrasen la consulta; nunca adelanta la primera
 consulta y mantiene al menos cinco minutos entre reintentos normales.
 
-Ejemplo sin retrasos ni tolerancia: para un inicio a las 18:00 y duración de una
-hora, las consultas serían a partir de 19:00, 19:10, 19:20, 19:30, 19:40, 20:00,
-20:30, 21:30, 23:30, 03:30 y 07:30. Solo se ejecutan dentro del horario del detector;
-los scrapeos generales también pueden obtener el resultado y detener el seguimiento.
+Para un inicio a las 18:00, sin retrasos del ejecutor, el primer turno sería a las
+19:07 y el séptimo a las 20:07. Los siguientes serían a las 21:07, 23:37,
+07:07 y 11:07 del día siguiente. Un marcador publicado en la pasada general
+también detiene el seguimiento de ese partido.
 GitHub Actions puede retrasar ejecuciones: estos horarios son objetivos de programación,
 no una garantía de latencia. [Comportamiento oficial de schedule](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
 
@@ -79,9 +80,18 @@ recupera marcadores que la FAB publica tarde. Requiere el secreto dedicado
 `FAB_MARCADORES_TOKEN` para leer candidatos y entregar marcadores en
 `https://adesa80.com/api/jobs/marcadores-fab`. El precheck entrega los candidatos al trabajador en un archivo temporal privado de esa ejecución. Si falta un resultado en la ficha, Playwright abre el Chrome que incluye el runner.
 
+En cada pasada general el job guarda los horarios conocidos de ayer, hoy y
+mañana del calendario de CLUB. Los turnos rápidos usan esa agenda y una
+lectura correcta de la ficha en los últimos siete días. Fuera de las ventanas
+se omiten las consultas a CLUB y a la FAB. En la ventana de dos a seis horas
+después del inicio se confirman los pendientes en CLUB y se lee una sola ficha
+para todos. Un horario deja de activar turnos cuando ya no quedan pendientes
+con ese inicio. CLUB admite publicar desde las dos horas, o al día siguiente
+si falta la hora. Los encuentros antiguos y sin hora siguen en la pasada general.
+
 La [ficha oficial de ADESA 80](https://www.andaluzabaloncesto.org/cadiz/resultados-club-196/adesa-80)
 reúne los calendarios del club en una sola página. Si un partido sigue sin
-marcador confirmado o la ficha sufre un fallo técnico, se consulta el calendario
+marcador confirmado o la ficha sufre un fallo técnico, la pasada general consulta el calendario
 individual de su grupo. Cada pasada abre como máximo 12 grupos individuales y
 rota el primero. Sólo admite las competiciones incluidas en `team_config.json`.
 
@@ -92,6 +102,12 @@ declaración explícita de finalización en esa misma fila. Si la FAB restringe 
 acceso, la pasada se detiene y el registro de GitHub indica la causa. Cada
 resultado confirmado se entrega por separado para que una corrección concurrente
 afecte sólo a ese partido.
+
+Una denegación de acceso al origen pausa los tres trabajos automáticos. Todos
+respetan la fecha o los segundos de `Retry-After` y esperan cuatro horas si
+la cabecera falta o es inválida. El turno rápido vuelve a habilitarse con una
+lectura correcta de la ficha en la recuperación general de CLUB tras un rechazo
+de su ficha. La subida manual de una ficha guardada sigue disponible.
 
 ## Coste y fiabilidad
 

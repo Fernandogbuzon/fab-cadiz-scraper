@@ -1,5 +1,7 @@
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from scraper_schedule import (
     MADRID,
@@ -35,6 +37,31 @@ class ScraperScheduleTests(unittest.TestCase):
         }
         # 18:00 Madrid in October is 16:00 UTC, estimated end 17:00 UTC.
         self.first_due = datetime(2026, 10, 16, 17, tzinfo=UTC)
+
+    def test_calendar_ticks_with_the_deployed_retry_budget(self):
+        raiz = Path(__file__).resolve().parents[1]
+        for archivo in ("team_config.json", "team_config.example.json"):
+            with self.subTest(archivo=archivo):
+                cfg = json.loads((raiz / archivo).read_text(encoding="utf-8"))
+                partido = {**self.match, "fecha": "10/12/2026", "hora": "18:00", "local": cfg["team_name"]}
+                # Cada ejecución llega a su minuto programado y la FAB aún no tiene acta.
+                inicio = datetime(2026, 12, 10, 17, 57, tzinfo=MADRID)
+                reintentos = {}
+                consultas = []
+                for minuto in range(0, 25 * 60 + 10, 10):
+                    tick = inicio + timedelta(minutes=minuto)
+                    if 2 <= tick.hour < 7:
+                        continue
+                    pendientes = pending_matches([partido], reintentos, cfg, tick)
+                    if pendientes:
+                        pendiente, = pendientes
+                        consultas.append(tick.strftime("%d %H:%M"))
+                        reintentos[pendiente["pid"]] = {"intento": pendiente["intento"], "ultimo": tick.isoformat()}
+                self.assertEqual(consultas, [
+                    "10 19:07", "10 19:17", "10 19:27", "10 19:37", "10 19:47", "10 19:57", "10 20:07",
+                    "10 21:07", "10 23:37", "11 07:07", "11 11:07",
+                ])
+                self.assertIsNone(retry_due_at(partido, reintentos[partido["match_key"]], cfg))
 
     def test_first_query_waits_until_estimated_end_including_equality(self):
         self.assertEqual(retry_due_at(self.match, {}, self.cfg), self.first_due)

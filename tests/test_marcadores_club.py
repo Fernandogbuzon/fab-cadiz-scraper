@@ -181,6 +181,11 @@ class Recuperacion(unittest.IsolatedAsyncioTestCase):
             club.comprobar_respuesta(Mock(status=200, headers={}, url="https://otro.test"), URL)
         self.assertIsNone(club.SinRedirecciones().redirect_request(None, None, 302, "", {}, "https://otro.test"))
 
+    def test_ficha_con_challenge_http_200_se_clasifica_como_restriccion(self):
+        for aviso in ("<title>Just a moment...</title>", "<form id='challenge-form'></form>"):
+            with self.subTest(aviso=aviso), self.assertRaises(club.FuenteRestringida):
+                club.extraer_ficha_club(f"<html>{aviso}</html>", "ADESA 80")
+
     async def test_precheck_y_lista_vacia_no_arrancan_navegador_ni_escriben(self):
         with patch.object(club, "api_club", return_value={"partidos": []}) as api:
             await club.main()
@@ -309,6 +314,34 @@ class CalendarioEnNavegador(unittest.IsolatedAsyncioTestCase):
             finally:
                 await navegador.close()
 
+    async def test_una_denegacion_vacia_en_la_entrada_o_el_postback_detiene_el_grupo(self):
+        from playwright.async_api import async_playwright
+
+        async with async_playwright() as pw:
+            navegador = await club.abrir_navegador(pw)
+            try:
+                for metodo in ("GET", "POST"):
+                    with self.subTest(metodo=metodo):
+                        pagina = await navegador.new_page()
+                        peticiones = []
+                        async def respuesta(ruta):
+                            self.assertEqual(ruta.request.url, URL)
+                            peticiones.append(ruta.request.method)
+                            if ruta.request.method == metodo:
+                                await ruta.fulfill(status=429, headers={"Retry-After": "7200"}, body="")
+                            else:
+                                await ruta.fulfill(content_type="text/html", body="""
+                                    <form method="post"><select name="form$DDLCategorias" onchange="this.form.submit()">
+                                    <option value="1">Otro</option><option value="2">Junior</option></select></form>""")
+                        await pagina.route("**/*", respuesta)
+                        with self.assertRaises(club.FuenteRestringida) as error:
+                            await club.leer_grupo(pagina, URL, "Junior", "Regular", "A")
+                        self.assertEqual(error.exception.retry_after, "7200")
+                        self.assertEqual(peticiones, ["GET"] if metodo == "GET" else ["GET", "POST"])
+                        await pagina.close()
+            finally:
+                await navegador.close()
+
     async def test_jornada_sin_cabecera_no_se_confunde_con_el_titulo(self):
         from playwright.async_api import Error, async_playwright
         from scraper_common import extraer_partidos_pagina
@@ -326,3 +359,40 @@ class CalendarioEnNavegador(unittest.IsolatedAsyncioTestCase):
                     await extraer_partidos_pagina(pagina)
             finally:
                 await navegador.close()
+
+    async def test_estados_del_partido_se_leen_solo_de_su_fila(self):
+        from playwright.async_api import async_playwright
+        from scraper_common import extraer_partidos_pagina
+
+        casos = [
+            ('data-estado="Estado:En juego"', '', 22, 18, False),
+            ('', '<td><i aria-label="Encuentro suspendido"></i></td>', 52, 48, False),
+            ('class="estado-en-directo"', '', 19, 7, False),
+            ('', '<td><i class="estado-partido">Marcador parcial</i></td>', 33, 25, False),
+            ('', '<td>Marcador provisional</td>', 13, 11, False),
+            ('', '<td class="estado">Partido aplazado</td>', 23, 55, False),
+            ('data-estado="Finalizado"', '<td><i title="Cancelado"></i></td>', 0, 0, False),
+            ('', '', 0, 0, False),
+            ('', '<td class="estado">Resultado final</td>', 0, 0, True),
+            ('title="Estado: finalizado"', '', 0, 0, True),
+            ('', '', 0, 20, True),
+        ]
+        filas = ''.join(f'<tr {atributo}><td>Local</td><td>{ml}</td><td>{mv}</td><td>Visitante</td>'
+                        f'<td><strong>10/12/2026</strong></td><td>Municipal</td>{extra}</tr>'
+                        for atributo, extra, ml, mv, _ in casos)
+        async with async_playwright() as pw:
+            navegador = await club.abrir_navegador(pw)
+            try:
+                pagina = await navegador.new_page()
+                await pagina.set_content('<div id="calendario"><header class="nombre_tabla"><h5>Jornada 1</h5>'
+                                         '</header><div class="table-responsive"><table>' + filas + '</table></div></div>')
+                partidos = await extraer_partidos_pagina(pagina)
+            finally:
+                await navegador.close()
+        self.assertEqual(len(partidos), len(casos))
+        for partido, (atributo, extra, ml, mv, confirmado) in zip(partidos, casos):
+            with self.subTest(atributo=atributo, extra=extra):
+                self.assertEqual(partido["es_resultado"], confirmado)
+                self.assertEqual((partido["marcador_local"], partido["marcador_visitante"]),
+                                 (ml, mv) if confirmado else (None, None))
+                self.assertEqual(partido.get("finalizado_explicito", False), confirmado and ml == mv == 0)

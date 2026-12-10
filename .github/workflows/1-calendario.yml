@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: scraper-escritura
@@ -25,43 +26,61 @@ jobs:
       scraping: ${{ steps.scraping.outcome }}
     env:
       TZ: Europe/Madrid
+      FAB_PAUSA_ARCHIVO: .fab-pausa.json
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Comprobar la pausa de la FAB
+        id: pausa
+        uses: ./.github/actions/pausa-fab
+        with:
+          operacion: comprobar
+
       - name: Comprobar disponibilidad de CENTRAL
+        if: steps.pausa.outputs.permitido == 'true'
         env:
           CENTRAL_SUPABASE_URL: ${{ secrets.CENTRAL_SUPABASE_URL }}
           CENTRAL_SUPABASE_SERVICE_KEY: ${{ secrets.CENTRAL_SUPABASE_SERVICE_KEY }}
         run: python3 scraper_precheck.py --comprobar-central
 
       - name: Setup Python
+        if: steps.pausa.outputs.permitido == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
           cache: 'pip'
 
       - name: Cache Playwright
+        if: steps.pausa.outputs.permitido == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
 
       - name: Instalar dependencias
+        if: steps.pausa.outputs.permitido == 'true'
         run: |
           pip install -r requirements.txt
           playwright install --with-deps chromium
 
       - name: Ejecutar scraper completo
         id: scraping
+        if: steps.pausa.outputs.permitido == 'true'
         env:
           CENTRAL_SUPABASE_URL: ${{ secrets.CENTRAL_SUPABASE_URL }}
           CENTRAL_SUPABASE_SERVICE_KEY: ${{ secrets.CENTRAL_SUPABASE_SERVICE_KEY }}
         run: |
           xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" \
             python scraper_competicion.py
+
+      - name: Conservar la pausa solicitada por la FAB
+        if: always() && env.FAB_PAUSA_NUEVA == 'true'
+        uses: ./.github/actions/pausa-fab
+        with:
+          operacion: guardar
 
       - name: Resumen
         if: always()

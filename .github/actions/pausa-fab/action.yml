@@ -1,0 +1,73 @@
+name: Pausa solicitada por la FAB
+description: Comparte la última fecha de reanudación entre las consultas a la FAB.
+inputs:
+  operacion:
+    description: comprobar antes de consultar o guardar una restricción recibida
+    required: true
+outputs:
+  permitido:
+    description: true cuando se ha comprobado que se puede consultar el origen
+    value: ${{ steps.comprobar.outputs.permitido }}
+runs:
+  using: composite
+  steps:
+    - name: Localizar la pausa de la rama predeterminada
+      id: indice
+      if: inputs.operacion == 'comprobar' && github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        clave=$(bash "$GITHUB_ACTION_PATH/clave.sh" fab-pausa-v1-)
+        echo "clave=$clave" >> "$GITHUB_OUTPUT"
+
+    - name: Restaurar la pausa conocida
+      id: restaurar
+      if: steps.indice.outputs.clave != ''
+      uses: actions/cache/restore@v4
+      with:
+        path: .fab-pausa.json
+        key: ${{ steps.indice.outputs.clave }}
+        fail-on-cache-miss: true
+
+    - name: Comprobar si ha terminado la pausa
+      id: comprobar
+      if: inputs.operacion == 'comprobar'
+      shell: bash
+      env:
+        RAMA_PREDETERMINADA: ${{ github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch }}
+        CLAVE: ${{ steps.indice.outputs.clave }}
+        RESTAURADA: ${{ steps.restaurar.outputs.cache-hit }}
+      run: |
+        if [[ "$RAMA_PREDETERMINADA" != true ]]; then
+          echo 'La pausa global se administra desde la rama predeterminada.'
+          echo 'permitido=false' >> "$GITHUB_OUTPUT"
+        else
+          if [[ -n "$CLAVE" && ( "$RESTAURADA" != true || ! -s .fab-pausa.json ) ]]; then
+            echo 'No se pudo restaurar la pausa registrada.' >&2
+            exit 1
+          fi
+          python3 pausa_fab.py comprobar
+        fi
+
+    - name: Guardar la nueva pausa aunque el scraper haya fallado
+      if: always() && inputs.operacion == 'guardar' && env.FAB_PAUSA_NUEVA == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: .fab-pausa.json
+        key: fab-pausa-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+    - name: Verificar que la pausa quedó disponible para el siguiente runner
+      if: always() && inputs.operacion == 'guardar' && env.FAB_PAUSA_NUEVA == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        clave="fab-pausa-v1-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        for espera in 0 2 5; do
+          sleep "$espera"
+          publicada=$(bash "$GITHUB_ACTION_PATH/clave.sh" "$clave")
+          if [[ "$publicada" == "$clave" ]]; then exit 0; fi
+        done
+        echo 'No se pudo confirmar la publicación de la pausa de la FAB.' >&2
+        exit 1

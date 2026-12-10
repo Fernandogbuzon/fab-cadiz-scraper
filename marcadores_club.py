@@ -14,8 +14,11 @@ from urllib.error import HTTPError
 from urllib.parse import unquote, urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
-from scraper_common import es_equipo_del_club, extraer_partidos_pagina, fecha_iso, slugify
-from scraper_schedule import MADRID
+from agenda_club import AgendaClub
+from fab_navegacion import FuenteRestringida, abrir_pagina, comprobar_acceso, comprobar_verificacion, enviar_postback
+from pausa_fab import registrar_restriccion
+from scraper_common import es_equipo_del_club, extraer_partidos_pagina, fecha_iso, sin_resultado_definitivo, slugify
+from scraper_schedule import MADRID, utc_now
 
 ENDPOINT = "https://adesa80.com/api/jobs/marcadores-fab"
 MAX_GRUPOS = 12
@@ -26,26 +29,20 @@ class SinRedirecciones(HTTPRedirectHandler):
         return None  # El token de publicación sólo se envía al endpoint configurado.
 
 
-def api_club(datos=None):
+def api_club(datos=None, *, agenda=False):
     token = os.environ.get("FAB_MARCADORES_TOKEN")
     if not token:
         raise ValueError("Falta FAB_MARCADORES_TOKEN")
     cuerpo = None if datos is None else json.dumps(datos).encode("utf-8")
-    peticion = Request(ENDPOINT, data=cuerpo, headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    url = ENDPOINT + "?agenda=1" if agenda else ENDPOINT
+    peticion = Request(url, data=cuerpo, headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     with build_opener(SinRedirecciones()).open(peticion, timeout=30) as respuesta:
         return json.load(respuesta)
 
 
-class FuenteRestringida(RuntimeError):
-    pass
-
-
 def comprobar_respuesta(respuesta, url):
-    if respuesta is None:
-        raise RuntimeError("La FAB no devolvió respuesta a la navegación")
+    comprobar_acceso(respuesta)
     estado = respuesta.status
-    if estado in (401, 403, 429) or respuesta.headers.get("cf-mitigated") == "challenge":
-        raise FuenteRestringida(f"Acceso restringido en la FAB (HTTP {estado})")
     origen, destino = urlsplit(url), urlsplit(respuesta.url)
     if estado != 200 or (destino.scheme, destino.netloc, unquote(destino.path).rstrip("/")) != (
         origen.scheme, origen.netloc, unquote(origen.path).rstrip("/")
@@ -76,15 +73,12 @@ def estados_fila(fila):
     return {(e if isinstance(e, str) else e.text_content()).strip().casefold() for e in elementos}
 
 
-def sin_resultado_definitivo(estados):
-    patron = (r"^(?:estado\s*:\s*)?(?:(?:partido|encuentro)\s+)?"
-              r"(?:cancelad[oa]|aplazad[oa]|suspendid[oa]|en juego|en curso|en directo|descanso|resultado provisional)\b")
-    return any(re.match(patron, re.sub(r"[-_]+", " ", estado)) for estado in estados)
-
-
 def extraer_ficha_club(pagina, club, *, copia_manual=False):
     from lxml import html
     documento = html.fromstring(pagina, parser=html.HTMLParser(no_network=True))
+    if not copia_manual:
+        comprobar_verificacion(documento.xpath("string(//title)"),
+                               documento.xpath("boolean(//form[@id='challenge-form'] | //*[@id='challenge-running'])"))
     if copia_manual:
         ids = documento.xpath("//@id")
         if len(set(ids)) != len(ids):
@@ -152,7 +146,7 @@ def opcion_unica(opciones, nombre):
 
 async def leer_grupo(pagina, url, categoria, fase, grupo):
     # Postbacks nativos de Web Forms. Se comprueba cada respuesta y el contexto final.
-    respuesta = await pagina.goto(url, wait_until="domcontentloaded")
+    respuesta = await abrir_pagina(pagina, url)
     comprobar_respuesta(respuesta, url)
     selecciones = []
     for campo, nombre in (("DDLCategorias", categoria), ("DDLFases", fase), ("DDLGrupos", grupo)):
@@ -163,9 +157,8 @@ async def leer_grupo(pagina, url, categoria, fase, grupo):
         )
         valor = opcion_unica(opciones, nombre)
         if await selector.input_value() != valor:
-            async with pagina.expect_navigation(wait_until="domcontentloaded") as carga:
-                await selector.select_option(valor)
-            comprobar_respuesta(await carga.value, url)
+            respuesta = await enviar_postback(pagina, selector, valor, url)
+            comprobar_respuesta(respuesta, url)
         selecciones.append((selector, valor))
     for selector, valor in selecciones:
         if await selector.input_value() != valor:
@@ -240,7 +233,7 @@ def entregar_coincidencias(candidatos, filas, fuente, publicar, errores):
     return guardados, sin_confirmar
 
 
-async def recuperar(partidos, config, leer, publicar, *, turno=None):
+async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=False, agenda=None):
     urls = defaultdict(list)
     for url in config["competitions"]:
         forma = urlsplit(url)
@@ -266,7 +259,12 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None):
         except FuenteRestringida:
             raise
         except Exception as error:
+            if solo_ficha:
+                raise
             print(f"No se pudo leer la ficha del club. Se comprobarán los calendarios individuales. {error}")
+        else:
+            if agenda is not None and not solo_ficha:
+                agenda.ficha_disponible(utc_now())
     guardados = 0
     pendientes = {}
     for contexto, candidatos in grupos.items():
@@ -280,7 +278,7 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None):
                           slugify(categoria), slugify(fase), slugify(grupo))
             entregados, candidatos = entregar_coincidencias(candidatos, por_grupo.get(referencia, []), ficha, publicar, errores)
             guardados += entregados
-        if candidatos:
+        if candidatos and not solo_ficha:
             pendientes[contexto] = candidatos
 
     orden = sorted(pendientes)
@@ -294,7 +292,7 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None):
             if not filas:
                 raise ValueError("La FAB no devolvió partidos para este grupo")
         except FuenteRestringida as error:
-            errores.append(str(error))
+            errores.append(error)
             break  # Todas las competiciones se consultan en el mismo sitio.
         except Exception as error:
             errores.append(f"{contexto}: {error}")
@@ -313,8 +311,15 @@ async def abrir_navegador(pw):
 
 
 async def main(comprobar=False):
+    rapido = os.environ.get("FAB_RITMO_CLUB") == "rapido"
+    ruta_agenda = os.environ.get("FAB_ESTADO_CLUB")
+    agenda = AgendaClub(ruta_agenda) if ruta_agenda else None
+    ahora = utc_now()
     archivo = os.environ.get("FAB_PENDIENTES_ARCHIVO")
-    if archivo and not comprobar:
+    if rapido and (agenda is None or not agenda.activos(ahora)):
+        print("Sin encuentro en ventana rápida con agenda y acceso a la ficha comprobados.")
+        partidos = []
+    elif archivo and not comprobar:
         if Path(archivo).name != archivo or not archivo.startswith("fab-pendientes-"):
             raise ValueError("Nombre de archivo temporal de candidatos no válido")
         ruta = Path(os.environ["RUNNER_TEMP"]) / archivo
@@ -323,9 +328,18 @@ async def main(comprobar=False):
         finally:
             ruta.unlink(missing_ok=True)
     else:
+        if rapido and not comprobar:
+            raise ValueError("La recuperación rápida necesita los pendientes de esta ejecución.")
+        if comprobar and agenda is not None and not rapido:
+            try:
+                agenda.actualizar(api_club(agenda=True), ahora)
+            except (OSError, ValueError) as error:
+                print(f"No se pudo renovar la agenda rápida. Continúa la recuperación general. {error}")
         partidos = api_club()["partidos"]
     if not isinstance(partidos, list):
         raise ValueError("Respuesta de CLUB sin lista de partidos")
+    if rapido and agenda is not None:
+        partidos = agenda.pendientes_rapidos(partidos, ahora, lista_completa=comprobar)
     if comprobar:
         print(f"{len(partidos)} partidos pendientes en CLUB")
         if os.environ.get("GITHUB_OUTPUT"):
@@ -356,9 +370,19 @@ async def main(comprobar=False):
                 pagina.set_default_timeout(15_000)
             return await leer_grupo(pagina, *contexto)
 
-        errores = await recuperar(partidos, config, leer, api_club)
+        try:
+            errores = await recuperar(partidos, config, leer, api_club, solo_ficha=rapido, agenda=agenda)
+            for error in errores:
+                if isinstance(error, FuenteRestringida):
+                    raise error
+        except Exception as error:
+            if isinstance(error, FuenteRestringida):
+                registrar_restriccion(error.retry_after)
+            if agenda is not None:
+                agenda.interrumpir_rapidos()
+            raise
     if errores:
-        raise RuntimeError("\n".join(errores))
+        raise RuntimeError("\n".join(map(str, errores)))
 
 
 if __name__ == "__main__":
