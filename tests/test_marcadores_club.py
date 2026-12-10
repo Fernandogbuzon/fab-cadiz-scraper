@@ -1,6 +1,9 @@
+import json
 import os
 import tempfile
 from pathlib import Path
+from stat import S_IMODE
+from tempfile import TemporaryDirectory
 import unittest
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
@@ -275,6 +278,52 @@ class Recuperacion(unittest.IsolatedAsyncioTestCase):
                 await club.main(comprobar=True, temporada="2024-2026")
             api.assert_not_called()
 
+    @patch.object(club, "cargar_config", return_value={**CONFIG, "club_results_url": FICHA})
+    async def test_comparte_un_solo_get_de_club_y_la_ficha_puede_resolver_sin_navegador(self, _config):
+        for restringida in (False, True):
+            with self.subTest(restringida=restringida), TemporaryDirectory() as directorio:
+                salida = Path(directorio, "outputs")
+                with patch.dict(os.environ, {"GITHUB_OUTPUT": str(salida), "RUNNER_TEMP": directorio,
+                                             "FAB_PENDIENTES_ARCHIVO": ""}), patch.object(club, "api_club") as api:
+                    api.side_effect = [{"partidos": [PARTIDO]}, {"guardados": 1}]
+                    await club.main(comprobar=True)
+                    campos = dict(linea.split("=", 1) for linea in salida.read_text().splitlines())
+                    self.assertEqual(campos["pendientes"], "true")
+                    archivo = Path(directorio, campos["archivo"])
+                    self.assertEqual(S_IMODE(archivo.stat().st_mode), 0o600)
+                    self.assertEqual(json.loads(archivo.read_text()), [PARTIDO])
+                    os.environ["FAB_PENDIENTES_ARCHIVO"] = archivo.name
+                    with patch.object(club, "abrir_navegador", new_callable=AsyncMock) as navegador, \
+                            patch.object(club, "leer_ficha_club") as ficha:
+                        if restringida:
+                            ficha.side_effect = club.FuenteRestringida("HTTP 403")
+                            with self.assertRaisesRegex(club.FuenteRestringida, "403"):
+                                await club.main()
+                            api.assert_called_once_with(temporada="2026-2027")
+                        else:
+                            ficha.return_value = club.extraer_ficha_club(HTML_FICHA, "ADESA 80")
+                            await club.main()
+                            self.assertEqual(api.call_count, 2)
+                            self.assertEqual(api.call_args_list[0].args, ())
+                            self.assertEqual(api.call_args_list[1].args[0]["resultados"][0]["id"], PARTIDO["id"])
+                        ficha.assert_called_once_with(FICHA, "ADESA 80")
+                        navegador.assert_not_awaited()
+                    self.assertFalse(archivo.exists())
+
+    @patch.object(club, "cargar_config", return_value={**CONFIG, "club_results_url": FICHA})
+    async def test_sin_pendientes_no_deja_archivo_y_un_lote_perdido_no_repite_el_get(self, _config):
+        with TemporaryDirectory() as directorio:
+            salida = Path(directorio, "outputs")
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(salida), "RUNNER_TEMP": directorio,
+                                         "FAB_PENDIENTES_ARCHIVO": ""}), patch.object(club, "api_club", return_value={"partidos": []}) as api:
+                await club.main(comprobar=True)
+                self.assertEqual(salida.read_text(), "temporada=2026-2027\npendientes=false\n")
+                self.assertEqual(list(Path(directorio).iterdir()), [salida])
+                os.environ["FAB_PENDIENTES_ARCHIVO"] = "fab-pendientes-perdido"
+                with self.assertRaises(FileNotFoundError):
+                    await club.main()
+                api.assert_called_once_with(temporada="2026-2027")
+
     async def test_acepta_el_cero_cero_explicito_y_respeta_el_numero_de_jornada(self):
         cero = {**FILA, "marcador_local": 0, "marcador_visitante": 0, "finalizado_explicito": True}
         err, _, guardar = await self.ejecutar([PARTIDO], [[{**cero, "jornada": "Jornada 05 - 29/11/2026"}]])
@@ -332,7 +381,7 @@ class CalendarioEnNavegador(unittest.IsolatedAsyncioTestCase):
                                + "</form>" + pestana + "<template>" + tabla + "</template>")
 
         async with async_playwright() as pw:
-            navegador = await pw.chromium.launch()
+            navegador = await club.abrir_navegador(pw)
             try:
                 pagina = await navegador.new_page()
                 await pagina.route("**/*", documento)
@@ -356,7 +405,7 @@ class CalendarioEnNavegador(unittest.IsolatedAsyncioTestCase):
         from scraper_common import extraer_partidos_pagina
 
         async with async_playwright() as pw:
-            navegador = await pw.chromium.launch()
+            navegador = await club.abrir_navegador(pw)
             try:
                 pagina = await navegador.new_page()
                 await pagina.set_content("""

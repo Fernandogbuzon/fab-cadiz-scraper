@@ -6,8 +6,10 @@ from contextlib import AsyncExitStack
 from datetime import datetime
 import json
 import os
+from pathlib import Path
 import re
 import sys
+from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError
 from urllib.parse import unquote, urlencode, urljoin, urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
@@ -73,9 +75,26 @@ def leer_html_fab(url):
         raise
 
 
-def extraer_ficha_club(pagina, club):
+def estados_fila(fila):
+    elementos = fila.xpath('descendant-or-self::*/@data-estado | descendant-or-self::*/@aria-label | '
+                           'descendant-or-self::*/@title | descendant-or-self::*[contains(concat(" ",normalize-space(@class)," ")," estado ")]')
+    return {(e if isinstance(e, str) else e.text_content()).strip().casefold() for e in elementos}
+
+
+def sin_resultado_definitivo(estados):
+    patron = (r"^(?:estado\s*:\s*)?(?:(?:partido|encuentro)\s+)?"
+              r"(?:cancelad[oa]|aplazad[oa]|suspendid[oa]|en juego|en curso|en directo|descanso|resultado provisional)\b")
+    return any(re.match(patron, re.sub(r"[-_]+", " ", estado)) for estado in estados)
+
+
+def extraer_ficha_club(pagina, club, *, copia_manual=False):
     from lxml import html
-    documento = html.fromstring(pagina)
+    documento = html.fromstring(pagina, parser=html.HTMLParser(no_network=True))
+    if copia_manual:
+        ids = documento.xpath("//@id")
+        if len(set(ids)) != len(ids):
+            raise ValueError("Identificadores repetidos en la copia.")
+    filas_leidas = 0
     nombres = documento.xpath('//article[contains(concat(" ", normalize-space(@class), " "), " tarjetas_equipos ")]/header/h5')
     if len(nombres) != 1 or slugify(nombres[0].text_content()) != slugify(club):
         raise ValueError("La ficha de la FAB no identifica al club configurado")
@@ -99,22 +118,31 @@ def extraer_ficha_club(pagina, club):
                 if tabla is None or tabla.tag != "table":
                     raise ValueError("Jornada sin tabla en la ficha FAB")
                 for fila in tabla.xpath("./tbody/tr"):
+                    filas_leidas += 1
                     celdas = fila.xpath("./td")
                     if (len(celdas) != 6 or "puntos_locales" not in celdas[1].classes
                             or "puntos_visitantes" not in celdas[2].classes):
                         raise ValueError("Fila de calendario ilegible en la ficha FAB")
                     local, ml, mv, visitante = (c.text_content().strip() for c in celdas[:4])
-                    if not any(es_equipo_del_club(equipo, club) for equipo in (local, visitante)):
-                        continue
                     completos = bool(re.fullmatch(r"[0-9]{1,3}", ml) and re.fullmatch(r"[0-9]{1,3}", mv))
-                    estados = fila.xpath('descendant-or-self::*/@data-estado | descendant-or-self::*/@aria-label | '
-                                         'descendant-or-self::*/@title | .//*[contains(concat(" ",normalize-space(@class)," ")," estado ")]')
-                    cierre = any((e if isinstance(e, str) else e.text_content()).strip().casefold()
-                                 in {"finalizado", "partido finalizado", "resultado final"} for e in estados)
+                    if copia_manual and not completos and (ml not in ("", "-") or mv not in ("", "-")):
+                        raise ValueError("Marcador parcial o ilegible en la copia.")
+                    if not any(es_equipo_del_club(equipo, club) for equipo in (local, visitante)):
+                        if copia_manual and completos:
+                            raise ValueError("El marcador no es del club.")
+                        continue
+                    estados = estados_fila(fila)
+                    if completos and sin_resultado_definitivo(estados):
+                        if copia_manual:
+                            raise ValueError("La copia incluye un marcador con un estado no definitivo.")
+                        completos = False
+                    cierre = bool(estados & {"finalizado", "partido finalizado", "resultado final"})
                     filas.append(dict(local=local, visitante=visitante, fecha=celdas[4].xpath("string(strong/text()[1])").strip(),
                                       jornada=jornada.xpath("string(h5)").strip(), es_resultado=completos,
                                       marcador_local=int(ml) if completos else None, marcador_visitante=int(mv) if completos else None,
                                       finalizado_explicito=cierre))
+    if copia_manual and filas_leidas != len(documento.xpath("//tr[td]")):
+        raise ValueError("Filas fuera del calendario validado.")
     if not grupos:
         raise ValueError("La FAB no devolvió calendarios en la ficha del club")
     return grupos
@@ -319,12 +347,27 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None):
     return errores
 
 
+async def abrir_navegador(pw):
+    # Actions proporciona Chrome estable. En local se usa el Chromium de Playwright.
+    return await pw.chromium.launch(channel=os.environ.get("FAB_CANAL_NAVEGADOR"))
+
+
 async def main(comprobar=False, *, temporada=None):
     config = cargar_config()
     if temporada is not None:
         limites_temporada(temporada)
         config = {**config, "season": temporada}
-    partidos = api_club(temporada=config["season"])["partidos"]
+    archivo = os.environ.get("FAB_PENDIENTES_ARCHIVO")
+    if archivo and not comprobar:
+        if Path(archivo).name != archivo or not archivo.startswith("fab-pendientes-"):
+            raise ValueError("Nombre de archivo temporal de candidatos no válido")
+        ruta = Path(os.environ["RUNNER_TEMP"]) / archivo
+        try:
+            partidos = json.loads(ruta.read_text(encoding="utf-8"))
+        finally:
+            ruta.unlink(missing_ok=True)
+    else:
+        partidos = api_club(temporada=config["season"])["partidos"]
     if not isinstance(partidos, list):
         raise ValueError("Respuesta de CLUB sin lista de partidos")
     if comprobar:
@@ -332,6 +375,12 @@ async def main(comprobar=False, *, temporada=None):
         if os.environ.get("GITHUB_OUTPUT"):
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as salida:
                 salida.write(f"temporada={config['season']}\n")
+                if partidos and os.environ.get("RUNNER_TEMP"):
+                    # NamedTemporaryFile crea un archivo privado y único para esta ejecución.
+                    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.environ["RUNNER_TEMP"],
+                                            prefix="fab-pendientes-", delete=False) as temporal:
+                        json.dump(partidos, temporal, ensure_ascii=False)
+                    salida.write(f"archivo={Path(temporal.name).name}\n")
                 salida.write(f"pendientes={'true' if partidos else 'false'}\n")
         return
     if not partidos:
@@ -345,7 +394,7 @@ async def main(comprobar=False, *, temporada=None):
             if pagina is None:
                 from playwright.async_api import async_playwright
                 pw = await recursos.enter_async_context(async_playwright())
-                navegador = await pw.chromium.launch()
+                navegador = await abrir_navegador(pw)
                 recursos.push_async_callback(navegador.close)
                 pagina = await navegador.new_page(locale="es-ES", timezone_id="Europe/Madrid")
                 pagina.set_default_timeout(15_000)

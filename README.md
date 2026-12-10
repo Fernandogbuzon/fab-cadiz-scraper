@@ -102,7 +102,7 @@ El workflow `3-marcadores-club.yml` consulta los partidos pendientes de la tempo
 en la copia de CLUB. Funciona incluso cuando CENTRAL está restringida y también
 recupera marcadores que la FAB publica tarde. Requiere el secreto dedicado
 `FAB_MARCADORES_TOKEN` para leer candidatos y entregar marcadores en
-`https://adesa80.com/api/jobs/marcadores-fab`. Sólo prepara Chromium si hay candidatos.
+`https://adesa80.com/api/jobs/marcadores-fab`. El precheck entrega los candidatos al trabajador en un archivo temporal privado de esa ejecución. Si falta un resultado en la ficha, Playwright abre el Chrome que incluye el runner.
 
 En **Actions → 3. Marcadores pendientes de ADESA → Run workflow**, el campo
 opcional `temporada` permite recuperar otro curso. En terminal, por ejemplo,
@@ -193,3 +193,62 @@ python -m unittest discover -s tests -v
 `--check` no abre el navegador ni modifica el estado. `--reset` limpia los reintentos.
 `intentos_resultados.json` queda como respaldo local; `.scraper-pending.json` es una
 instantánea efímera de CI y no contiene credenciales.
+
+### Publicar desde una ficha oficial guardada
+
+Si la FAB devuelve HTTP 403 a GitHub Actions y la ficha pública del club se
+puede consultar en el navegador, un mantenedor puede guardar esa página como
+HTML y usarla para confirmar partidos pendientes. Desde la raíz del repositorio,
+indica las fechas en que se jugaron los partidos, en orden día/mes/año.
+
+```sh
+python scripts/preparar_ficha_club.py ficha-publica.html 29/11/2026 02/12/2026 > ficha-recortada.html
+gh workflow run 4-ficha-guardada.yml --ref main -F ficha_html=@ficha-recortada.html
+```
+
+El primer comando extrae sólo las filas con resultado del club y las cabeceras
+que identifican su competición, grupo y jornada. Revisa los marcadores antes
+del segundo comando. El trabajo coteja las filas con los pendientes de CLUB,
+omite las que ya no tienen un partido pendiente y publica los marcadores
+confirmados en una transacción. Si la identidad es ambigua, pide revisar el lote.
+
+### Conservar las temporadas y restaurarlas en D1
+
+El archivo SQLite reúne los clubes, sus equipos, las competiciones, sus categorías
+y grupos, los partidos y las clasificaciones. Conserva los UUID y la clave de
+cada partido. La web y sus tareas continúan utilizando sus conexiones configuradas
+hasta que se adapte cada consumidor al nuevo origen.
+
+Con `psql` configurado para leer CENTRAL mediante libpq, ejecuta desde la raíz
+del repositorio en un directorio con espacio para la exportación. La cuenta
+necesita lectura de las siete tablas y permiso para ejecutar
+`public.fab_manifiesto_publico()`. Usa un nombre nuevo para cada edición.
+
+```sh
+mkdir -p archivo-local
+python scripts/exportar_central_publica.py archivo-local/exportacion
+python scripts/copia_publica.py crear archivo-local/exportacion archivo-local/temporadas.sqlite --manifiesto archivo-local/exportacion/manifiesto.json
+python scripts/copia_publica.py sql archivo-local/temporadas.sqlite archivo-local/temporadas.sql
+```
+
+La primera orden toma los datos y el manifiesto en una misma lectura de
+PostgreSQL. La segunda coteja las huellas de las cinco tablas de referencia
+y de todos los grupos. La tercera produce SQL de restauración con índices.
+Con un binding `FAB` que apunte a una base D1 vacía dedicada a **resultados
+públicos**, la restauración se prueba con
+`wrangler d1 execute FAB --local --file archivo-local/temporadas.sql`.
+Comprueba en esa copia los recuentos por temporada y
+la consulta de un grupo antes de importar en una D1 remota. Guarda una copia
+independiente de cada cierre de temporada para poder restaurarla con SQLite.
+
+El mantenedor también puede aplicar una ficha oficial recortada al archivo local.
+Este comando comprueba club, competición, grupo, jornada, fecha y equipos.
+Una fila con cierre oficial explícito puede confirmarse el mismo día una vez
+iniciado el partido. Un tanteo sin esa marca conserva el margen de dos horas
+desde el inicio, o hasta el día siguiente cuando falta la hora. Una segunda
+aplicación del mismo marcador conserva la edición. Las clasificaciones
+proceden de su propia publicación federativa.
+
+```sh
+python scripts/aplicar_ficha_sqlite.py archivo-local/temporadas.sqlite ficha-recortada.html
+```

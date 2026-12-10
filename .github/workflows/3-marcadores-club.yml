@@ -33,14 +33,14 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-      - name: Preparar navegador
+      - name: Preparar los lectores de la FAB
         if: steps.comprobar.outputs.pendientes == 'true'
-        run: |
-          python -m pip install 'playwright>=1.40.0' 'lxml>=5'
-          python -m playwright install --with-deps chromium
+        run: python -m pip install 'playwright>=1.40.0' 'lxml>=5'
       - name: Confirmar marcadores desde la FAB
         if: steps.comprobar.outputs.pendientes == 'true'
         env:
           FAB_TEMPORADA: ${{ steps.comprobar.outputs.temporada }}
+          FAB_PENDIENTES_ARCHIVO: ${{ steps.comprobar.outputs.archivo }}
+          FAB_CANAL_NAVEGADOR: chrome
           FAB_MARCADORES_TOKEN: ${{ secrets.FAB_MARCADORES_TOKEN }}
         run: python marcadores_club.py

@@ -1,0 +1,32 @@
+name: "4. Confirmar marcadores desde una ficha oficial guardada"
+on:
+  workflow_dispatch:
+    inputs:
+      ficha_html:
+        description: "Fragmento HTML de la ficha oficial de ADESA (máximo 40.000 bytes)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: marcadores-club
+  cancel-in-progress: false
+
+jobs:
+  confirmar:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Preparar lector de HTML
+        run: python -m pip install 'lxml>=5'
+      - name: Validar la copia manual y confirmar los pendientes en CLUB
+        env:
+          FAB_MARCADORES_TOKEN: ${{ secrets.FAB_MARCADORES_TOKEN }}
+        run: python copia_ficha_club.py
