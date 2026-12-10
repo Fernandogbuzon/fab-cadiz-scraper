@@ -294,6 +294,24 @@ class ResultPipelineTests(unittest.IsolatedAsyncioTestCase):
                     mocks.browser.close.assert_awaited_once()
                     mocks.pw.stop.assert_awaited_once()
 
+    async def test_denegacion_detiene_todos_los_grupos_y_no_publica_resultados(self):
+        with self.pipeline(source_error=scraper.FuenteRestringida("HTTP 429", "7200")) as mocks, \
+                patch.object(scraper, "registrar_restriccion") as registrar:
+            primero = due_match()
+            otro = {**primero, "pid": "match-b", "grupo_carpeta": "B"}
+            mocks.buscar_partidos_pendientes.return_value = [primero, otro]
+            with self.assertRaisesRegex(scraper.FuenteRestringida, "429"):
+                await scraper.actualizar_resultados()
+            mocks.scrape_grupo.assert_awaited_once()
+            mocks.scrape_otros_grupos_en_fase.assert_not_awaited()
+            mocks.actualizar_supabase_resultados.assert_not_called()
+            mocks.marcar_supabase_estado.assert_not_called()
+            registrar.assert_called_once_with("7200")
+            estado, resueltos = mocks.guardar_intentos.call_args.args
+            self.assertEqual(resueltos, set())
+            self.assertEqual([estado[p["pid"]]["intentos"] for p in (primero, otro)], [2, 2])
+            self.assertEqual(mocks._run_finalizar.call_args.args[1], "failed")
+
     async def test_successful_source_without_score_consumes_one_attempt(self):
         with self.pipeline(source=[web_match()]) as mocks:
             self.assertEqual(await scraper.actualizar_resultados(), 0)

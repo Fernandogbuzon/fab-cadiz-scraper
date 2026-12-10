@@ -5,12 +5,8 @@ Scraper Competiciones – Federación Andaluza de Baloncesto (Cádiz)
 Extrae calendario completo + clasificaciones de TODAS las competiciones,
 categorías, fases y grupos.
 
-Estrategia:
-  • Playwright en modo headed (necesario para que Cloudflare auto-resuelva
-    sus challenges).
-  • stealth para enmascarar la automatización.
-  • __doPostBack nativo del ASP.NET para cambiar filtros.
-  • Pausas aleatorias entre interacciones.
+Usa Playwright y los formularios ASP.NET públicos. Una denegación de la
+federación detiene la pasada completa.
 
 Carpetas de salida:
   src/data/<Competición>/<Categoría>/<Grupo>/<Fase>/
@@ -32,7 +28,6 @@ import re
 import sys
 import os
 import argparse
-import random
 import logging
 import unicodedata
 import hashlib
@@ -42,6 +37,8 @@ from typing import Optional
 from urllib.parse import unquote, urljoin, urlsplit
 
 from dotenv import load_dotenv
+from pausa_fab import registrar_restriccion
+from fab_navegacion import FuenteRestringida, abrir_pagina, crear_browser, pausa, seleccionar_dropdown
 from scraper_precheck import CentralRestringida
 from scraper_common import (
     build_stable_match_key,
@@ -151,14 +148,6 @@ SEL_CAT = f"select[name='{DDL_CATEGORIAS}']"
 SEL_FASE = f"select[name='{DDL_FASES}']"
 SEL_GRUPO = f"select[name='{DDL_GRUPOS}']"
 
-USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:122.0) Gecko/20100101 Firefox/122.0",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36 Edg/121.0.0.0",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-]
-
 # ─── Logging ─────────────────────────────────────────────────────────────────
 
 LOG_DIR = SCRIPT_DIR / "logs"
@@ -201,10 +190,6 @@ def _fecha_sort(f: str) -> str:
         return "00000000"
 
 
-async def pausa(lo: float = 0.8, hi: float = 2.5):
-    await asyncio.sleep(random.uniform(lo, hi))
-
-
 async def esperar_dropdown_con_opciones(page, selector: str, timeout: int = 15000) -> bool:
     """Espera a que un dropdown tenga al menos una opción con valor cargada.
     Más preciso que una pausa fija: retorna en cuanto el DOM está listo."""
@@ -224,55 +209,11 @@ async def esperar_dropdown_con_opciones(page, selector: str, timeout: int = 1500
 
 # ─── Browser helpers ─────────────────────────────────────────────────────────
 
-async def crear_browser(headless: bool = False):
-    from playwright.async_api import async_playwright
-    from playwright_stealth import Stealth
-
-    pw = await async_playwright().start()
-    browser = await pw.chromium.launch(
-        headless=headless,
-        args=[
-            "--no-sandbox",
-            "--disable-setuid-sandbox",
-            "--disable-blink-features=AutomationControlled",
-            "--disable-dev-shm-usage",
-        ],
-    )
-    stealth = Stealth()
-    context = await browser.new_context(
-        user_agent=random.choice(USER_AGENTS),
-        viewport={"width": 1366, "height": 768},
-        locale="es-ES",
-        timezone_id="Europe/Madrid",
-        extra_http_headers={
-            "Accept-Language": "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7",
-        },
-    )
-    await stealth.apply_stealth_async(context)
-    page = await context.new_page()
-    return pw, browser, context, page
-
-
 async def esperar_pagina(page, timeout: int = 60000) -> bool:
-    """Espera a que la página real cargue (selector de categoría visible)."""
     try:
         await page.wait_for_selector(SEL_CAT, timeout=timeout, state="visible")
-        await asyncio.sleep(0.5)  # Pequeña pausa adicional para asegurar estabilidad
         return True
     except Exception:
-        try:
-            title = await page.title()
-            if "moment" in title.lower() or "momento" in title.lower():
-                logger.info("  ⏳ Challenge CF detectado, esperando resolución...")
-                try:
-                    await page.wait_for_selector(SEL_CAT, timeout=120000, state="visible")
-                    await asyncio.sleep(1.0)  # Pausa adicional tras resolver CF
-                    return True
-                except Exception:
-                    logger.error("  ❌ CF challenge no se resolvió")
-                    return False
-        except Exception:
-            pass
         return False
 
 
@@ -282,55 +223,6 @@ async def obtener_opciones(page, selector: str) -> list[dict]:
         selector + " option",
         "opts => opts.map(o => ({value: o.value, text: o.textContent.trim().replace(/\\s+/g, ' ')}))",
     )
-
-
-async def seleccionar_dropdown(page, selector: str, ddl_name: str, value: str, max_retries: int = 3):
-    """Selecciona valor en dropdown y espera la navegación del postback ASP.NET."""
-    for intento in range(max_retries):
-        try:
-            # Esperar a que el selector esté disponible
-            await page.wait_for_selector(selector, timeout=10000, state="visible")
-
-            # La primera opción y los filtros con una única opción ya suelen
-            # estar seleccionados. Evitar select_option ahorra un postback
-            # redundante, o su timeout de 90 s si la página no navega.
-            if await page.locator(selector).input_value() == value:
-                return True
-
-            await page.evaluate("() => { window.__cFRLUnblockHandlers = true; }")
-            
-            # Intentar selección con navegación
-            try:
-                async with page.expect_navigation(wait_until="load", timeout=90000):
-                    await page.select_option(selector, value)
-                await asyncio.sleep(0.3)
-            except Exception as nav_error:
-                # La navegación puede fallar si es muy rápida o no hay cambio real
-                logger.debug(f"  Navigation event timeout (puede ser normal): {nav_error}")
-                await asyncio.sleep(0.8)
-
-            # Verificar que la página esté lista
-            ok = await esperar_pagina(page, timeout=90000)
-            if ok and await page.locator(selector).input_value() == value:
-                await pausa(0.5, 1.2)  # Reducido: esperar_pagina ya garantiza DOM listo
-                return True
-
-            if intento < max_retries - 1:
-                logger.warning(f"  ⚠️ Intento {intento + 1}/{max_retries} falló para {ddl_name}, reintentando...")
-                await asyncio.sleep(2.0)
-            else:
-                logger.error(f"  ❌ Error tras {max_retries} intentos de postback de {ddl_name}")
-                return False
-
-        except Exception as e:
-            if intento < max_retries - 1:
-                logger.warning(f"  ⚠️ Error en intento {intento + 1}/{max_retries}: {e}")
-                await asyncio.sleep(2.0)
-            else:
-                logger.error(f"  ❌ Error crítico tras {max_retries} intentos: {e}")
-                return False
-    
-    return False
 
 
 # ─── Extracción de partidos ──────────────────────────────────────────────────
@@ -511,18 +403,20 @@ async def resolver_urls_actuales(page, urls: list[str]) -> list[str]:
 
     La federación renumera `delegacion-competicion-<id>` cada temporada pero
     conserva el slug (`comp-copa-andalucia-a`, ...). Sin esto, el scraper deja
-    de funcionar en silencio en cada cambio de temporada. Ante cualquier fallo
-    devolvemos las URLs tal cual: esto es una red de seguridad, no un requisito.
+    de funcionar en silencio en cada cambio de temporada. Si el índice falla
+    usamos las URLs configuradas, salvo que la FAB haya denegado el acceso.
     """
     if not PROVINCE_BASE_URL:
         return urls
     try:
-        await page.goto(PROVINCE_BASE_URL + "/", wait_until="domcontentloaded", timeout=60000)
+        await abrir_pagina(page, PROVINCE_BASE_URL + "/")
         await page.wait_for_selector("a[href*='delegacion-competicion-']", state="attached", timeout=15000)
         hrefs = await page.eval_on_selector_all(
             "a[href*='delegacion-competicion-']",
             "els => els.map(e => e.getAttribute('href'))",
         )
+    except FuenteRestringida:
+        raise
     except Exception as e:
         logger.warning(f"⚠️ No se pudo leer el índice de competiciones: {e}. Uso URLs del config.")
         return urls
@@ -1057,7 +951,7 @@ async def scrape_una_competicion(
     Devuelve (total_partidos, comp_carpeta, grupos_escritos, grupos_saltados)."""
 
     logger.info(f"📡 Navegando a {url}")
-    await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    await abrir_pagina(page, url)
     # La federación redirige a /errores?codigo=404 cuando el ID de competición
     # ya no existe (renumeración de temporada). Cortamos aquí en vez de esperar
     # 60 s a un selector que nunca va a aparecer.
@@ -1070,7 +964,7 @@ async def scrape_una_competicion(
         raise RuntimeError(f"No se pudo cargar la página de competición: {url}")
     # Esperar a que las categorías tengan opciones (más preciso que pausa fija)
     await esperar_dropdown_con_opciones(page, SEL_CAT)
-    await pausa(0.5, 1.2)
+    await pausa(1.2)
 
     # Obtener nombre real de la competición
     comp_nombre = await obtener_nombre_competicion(page)
@@ -1110,7 +1004,7 @@ async def scrape_una_competicion(
         logger.info(f"\n{'─' * 55}")
         logger.info(f"📂 CATEGORÍA: {cat_nombre}")
 
-        ok = await seleccionar_dropdown(page, SEL_CAT, DDL_CATEGORIAS, cat_value, max_retries=3)
+        ok = await seleccionar_dropdown(page, SEL_CAT, DDL_CATEGORIAS, cat_value)
         if not ok:
             raise RuntimeError(f"No se pudo seleccionar la categoría {cat_nombre}")
         # Esperar a que las fases se carguen antes de leerlas
@@ -1130,7 +1024,7 @@ async def scrape_una_competicion(
             fase_value = fase["value"]
             logger.info(f"  📄 Fase: {fase_nombre}")
 
-            ok = await seleccionar_dropdown(page, SEL_FASE, DDL_FASES, fase_value, max_retries=2)
+            ok = await seleccionar_dropdown(page, SEL_FASE, DDL_FASES, fase_value)
             if not ok:
                 raise RuntimeError(f"No se pudo seleccionar la fase {fase_nombre}")
             # Esperar a que los grupos se carguen antes de leerlos
@@ -1150,7 +1044,7 @@ async def scrape_una_competicion(
                 grupo_value = grupo["value"]
                 logger.info(f"    🏷️  Grupo: {grupo_nombre}")
 
-                ok = await seleccionar_dropdown(page, SEL_GRUPO, DDL_GRUPOS, grupo_value, max_retries=2)
+                ok = await seleccionar_dropdown(page, SEL_GRUPO, DDL_GRUPOS, grupo_value)
                 if not ok:
                     raise RuntimeError(f"No se pudo seleccionar el grupo {grupo_nombre}")
 
@@ -1161,7 +1055,7 @@ async def scrape_una_competicion(
                         aria = await cal_tab.get_attribute("aria-selected")
                         if aria != "true":
                             await cal_tab.click()
-                            await pausa(0.5, 1.0)
+                            await pausa(1.0)
                 except Exception:
                     pass
 
@@ -1194,9 +1088,9 @@ async def scrape_una_competicion(
                 else:
                     grupos_saltados += 1
 
-                await pausa(0.3, 0.7)
-            await pausa(0.4, 0.9)
-        await pausa(0.8, 1.8)
+                await pausa(0.7)
+            await pausa(0.9)
+        await pausa(1.8)
 
     if not solo_grupos_club and not filtro_cat and not total_partidos and not grupos_incompletos:
         raise RuntimeError(f"La FAB no devolvió partidos para la competición configurada {comp_nombre}.")
@@ -1244,65 +1138,37 @@ async def scrape_todas(
                     continue
             urls_filtradas.append(url)
 
-        if parallel and len(urls_filtradas) > 1:
-            # ── Modo paralelo: una pestaña por competición ──────────────────
-            logger.info(f"⚡ Modo paralelo: {len(urls_filtradas)} competiciones en paralelo")
-            pages_extra = [await context.new_page() for _ in range(len(urls_filtradas) - 1)]
-            all_pages = [page] + pages_extra
+        # Una sola navegación en curso permite detener todo el origen en la primera denegación.
+        if parallel:
+            logger.info("Las competiciones se consultan en serie para respetar las restricciones de la FAB.")
+        for comp_idx, url in enumerate(urls_filtradas):
+            logger.info(f"\n{'═' * 60}")
+            logger.info(f"🏆 [{comp_idx + 1}/{len(urls_filtradas)}] {url}")
+            logger.info(f"{'═' * 60}")
 
-            async def _scrape_con_retraso(p, url, delay: float):
-                if delay > 0:
-                    await asyncio.sleep(delay)
+            try:
+                tp, comp_carpeta, gs, gsk = await scrape_una_competicion(
+                    page, url, filtro_cat, solo_grupos_club=_comp_id_y_slug(url)[1] not in slugs_configurados,
+                    errores_grupo=run_errors,
+                )
+                gran_total_partidos += tp
+                total_groups_scraped += gs
+                total_groups_skipped += gsk
+                resultados.append((url, tp, "✅", comp_carpeta, gs, gsk, None))
+            except FuenteRestringida:
+                raise
+            except Exception as e:
+                logger.error(f"❌ Error en competición: {e}", exc_info=True)
+                run_errors.append({"url": url, "error": str(e)})
+                resultados.append((url, 0, f"❌ {e}", "", 0, 0, str(e)))
                 try:
-                    tp, comp_carpeta, gs, gsk = await scrape_una_competicion(
-                        p, url, filtro_cat, solo_grupos_club=_comp_id_y_slug(url)[1] not in slugs_configurados,
-                        errores_grupo=run_errors,
-                    )
-                    return (url, tp, "✅", comp_carpeta, gs, gsk, None)
-                except Exception as exc:
-                    logger.error(f"❌ Error en competición: {exc}", exc_info=True)
-                    return (url, 0, f"❌ {exc}", "", 0, 0, str(exc))
+                    await page.goto("about:blank")
+                    await pausa(2.0)
+                except Exception:
+                    pass
 
-            tasks = [
-                _scrape_con_retraso(all_pages[i], url, i * 3.0)
-                for i, url in enumerate(urls_filtradas)
-            ]
-            resultados = list(await asyncio.gather(*tasks))
-            for r in resultados:
-                gran_total_partidos += r[1]
-                total_groups_scraped += r[4]
-                total_groups_skipped += r[5]
-                if r[6]:
-                    run_errors.append({"url": r[0], "error": r[6]})
-
-        else:
-            # ── Modo secuencial (defecto) ────────────────────────────────────
-            for comp_idx, url in enumerate(urls_filtradas):
-                logger.info(f"\n{'═' * 60}")
-                logger.info(f"🏆 [{comp_idx + 1}/{len(urls_filtradas)}] {url}")
-                logger.info(f"{'═' * 60}")
-
-                try:
-                    tp, comp_carpeta, gs, gsk = await scrape_una_competicion(
-                        page, url, filtro_cat, solo_grupos_club=_comp_id_y_slug(url)[1] not in slugs_configurados,
-                        errores_grupo=run_errors,
-                    )
-                    gran_total_partidos += tp
-                    total_groups_scraped += gs
-                    total_groups_skipped += gsk
-                    resultados.append((url, tp, "✅", comp_carpeta, gs, gsk, None))
-                except Exception as e:
-                    logger.error(f"❌ Error en competición: {e}", exc_info=True)
-                    run_errors.append({"url": url, "error": str(e)})
-                    resultados.append((url, 0, f"❌ {e}", "", 0, 0, str(e)))
-                    try:
-                        await page.goto("about:blank")
-                        await pausa(1.0, 2.0)
-                    except Exception:
-                        pass
-
-                if comp_idx < len(urls_filtradas) - 1:
-                    await pausa(1.5, 3.0)
+            if comp_idx < len(urls_filtradas) - 1:
+                await pausa(3.0)
 
         # Resumen final
         logger.info(f"\n{'═' * 60}")
@@ -1322,6 +1188,8 @@ async def scrape_todas(
             run_status = "failed"
 
     except Exception as e:
+        if isinstance(e, FuenteRestringida):
+            registrar_restriccion(e.retry_after)
         logger.error(f"❌ Error crítico: {e}", exc_info=True)
         run_errors.append({"error": str(e)})
         run_status = "failed"
@@ -1358,6 +1226,8 @@ async def modo_automatico(headless: bool = False, filtro_comp: Optional[str] = N
     while True:
         try:
             await scrape_todas(filtro_comp=filtro_comp, headless=headless, parallel=parallel)
+        except FuenteRestringida:
+            raise
         except Exception as e:
             logger.error(f"❌ Error: {e}")
 
@@ -1386,10 +1256,9 @@ def main():
     parser.add_argument("--competicion", type=str, default=None,
                         help="Filtrar por nombre de competición (busca en el slug de la URL)")
     parser.add_argument("--categoria", type=str, default=None, help="Filtrar categoría")
-    parser.add_argument("--headless", action="store_true", help="Modo headless (puede fallar con CF)")
+    parser.add_argument("--headless", action="store_true", help="Modo headless")
     parser.add_argument("--parallel", action="store_true",
-                        help="Scrapear competiciones en paralelo (una pestaña por competición, "
-                             "más rápido pero mayor carga para el servidor)")
+                        help="Opción histórica. Las competiciones de la FAB se consultan en serie.")
     parser.add_argument("--from-db", action="store_true",
                         help="Obtener URLs de competición desde club_competitions (Supabase) "
                              "en vez de team_config.json")

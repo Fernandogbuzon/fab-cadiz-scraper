@@ -24,7 +24,6 @@ import re
 import sys
 import os
 import argparse
-import random
 import logging
 import unicodedata
 from difflib import SequenceMatcher
@@ -33,6 +32,8 @@ from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
+from pausa_fab import registrar_restriccion
+from fab_navegacion import FuenteRestringida, abrir_pagina, crear_browser, pausa, seleccionar_dropdown
 from scraper_common import (
     build_lookup_key, es_equipo_del_club, extraer_partidos_pagina, fecha_iso,
     fecha_key, marcador_confirmado, parse_fecha_hora, slugify as _shared_slugify,
@@ -109,12 +110,6 @@ SEL_CAT = f"select[name='{DDL_CATEGORIAS}']"
 SEL_FASE = f"select[name='{DDL_FASES}']"
 SEL_GRUPO = f"select[name='{DDL_GRUPOS}']"
 
-USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:122.0) Gecko/20100101 Firefox/122.0",
-]
-
 # Fix Windows console encoding
 if sys.platform == 'win32':
     for stream in (sys.stdout, sys.stderr):
@@ -189,10 +184,6 @@ def parse_fecha(fecha_str: str, hora_str: str) -> datetime:
 
 def slugify(text: str) -> str:
     return _shared_slugify(text)
-
-
-async def pausa(lo: float = 0.5, hi: float = 1.5):
-    await asyncio.sleep(random.uniform(lo, hi))
 
 
 def normalizar_nombre(nombre: str) -> str:
@@ -294,48 +285,11 @@ def agrupar_por_grupo(pendientes: list[dict]) -> dict[str, list[dict]]:
 
 # ─── Browser helpers ─────────────────────────────────────────────────────────
 
-async def crear_browser(headless: bool = False):
-    from playwright.async_api import async_playwright
-    from playwright_stealth import Stealth
-
-    pw = await async_playwright().start()
-    browser = await pw.chromium.launch(
-        headless=headless,
-        args=["--no-sandbox", "--disable-setuid-sandbox",
-              "--disable-blink-features=AutomationControlled",
-              "--disable-dev-shm-usage"],
-    )
-    stealth = Stealth()
-    context = await browser.new_context(
-        user_agent=random.choice(USER_AGENTS),
-        viewport={"width": 1366, "height": 768},
-        locale="es-ES",
-        timezone_id="Europe/Madrid",
-        extra_http_headers={"Accept-Language": "es-ES,es;q=0.9"},
-    )
-    await stealth.apply_stealth_async(context)
-    page = await context.new_page()
-    return pw, browser, context, page
-
-
 async def esperar_pagina(page, timeout: int = 60000) -> bool:
     try:
         await page.wait_for_selector(SEL_CAT, timeout=timeout, state="visible")
-        await asyncio.sleep(0.5)  # Pequeña pausa adicional para asegurar estabilidad
         return True
     except Exception:
-        try:
-            title = await page.title()
-            if "moment" in title.lower() or "momento" in title.lower():
-                logger.info("  CF challenge, esperando...")
-                try:
-                    await page.wait_for_selector(SEL_CAT, timeout=120000, state="visible")
-                    await asyncio.sleep(1.0)  # Pausa adicional tras resolver CF
-                    return True
-                except Exception:
-                    return False
-        except Exception:
-            pass
         return False
 
 
@@ -360,46 +314,6 @@ async def obtener_opciones(page, selector: str) -> list[dict]:
         selector + " option",
         "opts => opts.map(o => ({value: o.value, text: o.textContent.trim().replace(/\\s+/g, ' ')}))",
     )
-
-
-async def seleccionar_dropdown(page, selector: str, ddl_name: str, value: str, max_retries: int = 3):
-    for intento in range(max_retries):
-        try:
-            await page.evaluate("() => { window.__cFRLUnblockHandlers = true; }")
-            
-            # Esperar a que el selector esté disponible
-            await page.wait_for_selector(selector, timeout=10000, state="visible")
-            if await page.locator(selector).input_value() == value:
-                return True
-            
-            # Intentar selección con navegación
-            try:
-                async with page.expect_navigation(wait_until="load", timeout=90000):
-                    await page.select_option(selector, value)
-                await asyncio.sleep(0.3)
-            except Exception as nav_error:
-                # La navegación puede fallar si es muy rápida o no hay cambio real
-                logger.debug(f"  Navigation event timeout (puede ser normal): {nav_error}")
-                await asyncio.sleep(0.8)
-
-            # Verificar que la página esté lista
-            ok = await esperar_pagina(page, timeout=90000)
-            if ok and await page.locator(selector).input_value() == value:
-                await pausa(0.5, 1.2)
-                return True
-
-            if intento < max_retries - 1:
-                logger.warning(f"  Intento {intento + 1}/{max_retries} falló para {ddl_name}, reintentando...")
-                await asyncio.sleep(2.0)
-
-        except Exception as e:
-            if intento < max_retries - 1:
-                logger.warning(f"  Error en intento {intento + 1}/{max_retries}: {e}")
-                await asyncio.sleep(2.0)
-            else:
-                logger.error(f"  Error crítico tras {max_retries} intentos: {e}")
-    
-    return False
 
 
 # ─── Match dropdown to folder ───────────────────────────────────────────────
@@ -476,12 +390,12 @@ async def scrape_grupo(page, comp_url, cat_carpeta, fase_carpeta, grupo_carpeta)
 
     if not comp_id or comp_id not in page_url:
         logger.info(f"  Navegando a: {comp_url}")
-        await page.goto(comp_url, wait_until="domcontentloaded", timeout=60000)
+        await abrir_pagina(page, comp_url)
         if not await esperar_pagina(page, timeout=60000):
             logger.error("  No se pudo cargar la pagina")
             return []
         await esperar_dropdown_con_opciones(page, SEL_CAT)
-        await pausa(0.5, 1.0)
+        await pausa(1.0)
 
     # Categoria
     cats = await obtener_opciones(page, SEL_CAT)
@@ -492,8 +406,8 @@ async def scrape_grupo(page, comp_url, cat_carpeta, fase_carpeta, grupo_carpeta)
         return []
 
     logger.info(f"  Categoria: {cat_carpeta}")
-    if not await seleccionar_dropdown(page, SEL_CAT, DDL_CATEGORIAS, cat_value, max_retries=3):
-        logger.error(f"  No se pudo cambiar a categoría {cat_carpeta} tras múltiples intentos")
+    if not await seleccionar_dropdown(page, SEL_CAT, DDL_CATEGORIAS, cat_value):
+        logger.error(f"  No se pudo cambiar a categoría {cat_carpeta} en el formulario")
         return []
     await esperar_dropdown_con_opciones(page, SEL_FASE)
 
@@ -509,7 +423,7 @@ async def scrape_grupo(page, comp_url, cat_carpeta, fase_carpeta, grupo_carpeta)
         return []
 
     logger.info(f"  Fase: {fase_carpeta}")
-    if not await seleccionar_dropdown(page, SEL_FASE, DDL_FASES, fase_value, max_retries=2):
+    if not await seleccionar_dropdown(page, SEL_FASE, DDL_FASES, fase_value):
         logger.warning(f"  No se pudo cambiar a fase {fase_carpeta}")
         return []
     await esperar_dropdown_con_opciones(page, SEL_GRUPO)
@@ -525,7 +439,7 @@ async def scrape_grupo(page, comp_url, cat_carpeta, fase_carpeta, grupo_carpeta)
         return []
 
     logger.info(f"  Grupo: {grupo_carpeta}")
-    if not await seleccionar_dropdown(page, SEL_GRUPO, DDL_GRUPOS, grupo_value, max_retries=2):
+    if not await seleccionar_dropdown(page, SEL_GRUPO, DDL_GRUPOS, grupo_value):
         logger.warning(f"  No se pudo cambiar a grupo {grupo_carpeta}")
         return []
 
@@ -536,7 +450,7 @@ async def scrape_grupo(page, comp_url, cat_carpeta, fase_carpeta, grupo_carpeta)
             aria = await cal_tab.get_attribute("aria-selected")
             if aria != "true":
                 await cal_tab.click()
-                await pausa(0.5, 1.0)
+                await pausa(1.0)
     except Exception:
         pass
 
@@ -570,18 +484,18 @@ async def scrape_otros_grupos_en_fase(
         comp_id = "/delegacion-competicion" + parts[1].split("/")[0]
 
     if not comp_id or comp_id not in (page.url or ""):
-        await page.goto(comp_url, wait_until="domcontentloaded", timeout=60000)
+        await abrir_pagina(page, comp_url)
         if not await esperar_pagina(page, timeout=60000):
             raise RuntimeError("No se pudo leer la fase para buscar grupos alternativos")
         await esperar_dropdown_con_opciones(page, SEL_CAT)
-        await pausa(0.5, 1.0)
+        await pausa(1.0)
 
     cats = await obtener_opciones(page, SEL_CAT)
     cats = [c for c in cats if c["value"]]
     cat_value = match_opcion_a_carpeta(cats, cat_carpeta)
     if not cat_value:
         raise RuntimeError("No se pudo leer la fase para buscar grupos alternativos")
-    if not await seleccionar_dropdown(page, SEL_CAT, DDL_CATEGORIAS, cat_value, max_retries=2):
+    if not await seleccionar_dropdown(page, SEL_CAT, DDL_CATEGORIAS, cat_value):
         raise RuntimeError("No se pudo leer la fase para buscar grupos alternativos")
     await esperar_dropdown_con_opciones(page, SEL_FASE)
 
@@ -592,7 +506,7 @@ async def scrape_otros_grupos_en_fase(
         fase_value = fases[0]["value"] if len(fases) == 1 else None
     if not fase_value:
         raise RuntimeError("No se pudo leer la fase para buscar grupos alternativos")
-    if not await seleccionar_dropdown(page, SEL_FASE, DDL_FASES, fase_value, max_retries=2):
+    if not await seleccionar_dropdown(page, SEL_FASE, DDL_FASES, fase_value):
         raise RuntimeError("No se pudo leer la fase para buscar grupos alternativos")
     await esperar_dropdown_con_opciones(page, SEL_GRUPO)
 
@@ -604,7 +518,7 @@ async def scrape_otros_grupos_en_fase(
 
     for grupo_opt in grupos:
         logger.info(f"  🔍 Grupo de la fase: '{grupo_opt['text']}'")
-        if not await seleccionar_dropdown(page, SEL_GRUPO, DDL_GRUPOS, grupo_opt["value"], max_retries=2):
+        if not await seleccionar_dropdown(page, SEL_GRUPO, DDL_GRUPOS, grupo_opt["value"]):
             raise RuntimeError("No se pudo seleccionar un grupo alternativo")
         try:
             cal_tab = page.locator("#calendario-tab")
@@ -612,7 +526,7 @@ async def scrape_otros_grupos_en_fase(
                 aria = await cal_tab.get_attribute("aria-selected")
                 if aria != "true":
                     await cal_tab.click()
-                    await pausa(0.5, 1.0)
+                    await pausa(1.0)
         except Exception:
             pass
         partidos = await extraer_partidos_pagina(page)
@@ -841,6 +755,7 @@ async def actualizar_resultados(headless: bool = False, check_only: bool = False
     grupos = agrupar_por_grupo(pendientes)
     intentos = {key: dict(info) for key, info in _intentos_iniciales.items()}
     resueltos: set[str] = set()
+    atendidos: set[str] = set()
     run_errors: list[dict] = []
     grupos_scrapeados = 0
     otros_grupos_cache: dict = {}
@@ -850,6 +765,7 @@ async def actualizar_resultados(headless: bool = False, check_only: bool = False
     def registrar_consulta(match: dict, *, comprobado: bool):
         # Only a successful source read consumes the result-attempt budget.
         # Technical failures still persist a cooldown so the next run cannot spin.
+        atendidos.add(match['pid'])
         intentos[match['pid']] = {
             "intentos": match['intento'] if comprobado else match['intento'] - 1,
             "ultimo": utc_now().isoformat(),
@@ -909,6 +825,8 @@ async def actualizar_resultados(headless: bool = False, check_only: bool = False
                         logger.info(f"  Presupuesto agotado: {pid}; continúa en los dos scrapeos generales diarios")
                     else:
                         logger.info(f"  Sin resultado: {pid}; intento {match['intento']}/{MAX_INTENTOS}")
+            except FuenteRestringida:
+                raise
             except Exception as exc:
                 logger.error(f"Error al consultar {key}: {exc}")
                 run_errors.append({"grupo": key, "error": str(exc)})
@@ -920,10 +838,13 @@ async def actualizar_resultados(headless: bool = False, check_only: bool = False
                 except Exception:
                     pass
     except Exception as exc:
+        if isinstance(exc, FuenteRestringida):
+            registrar_restriccion(exc.retry_after)
         run_errors.append({"error": str(exc)})
         for match in pendientes:
-            if match['pid'] not in resueltos:
+            if match['pid'] not in resueltos and match['pid'] not in atendidos:
                 registrar_consulta(match, comprobado=False)
+        raise
     finally:
         try:
             guardar_intentos(intentos, resueltos)

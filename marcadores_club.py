@@ -15,6 +15,7 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
 from agenda_club import AgendaClub
+from fab_navegacion import FuenteRestringida, abrir_pagina, comprobar_acceso, comprobar_verificacion, enviar_postback
 from pausa_fab import registrar_restriccion
 from scraper_common import es_equipo_del_club, extraer_partidos_pagina, fecha_iso, sin_resultado_definitivo, slugify
 from scraper_schedule import MADRID, utc_now
@@ -39,16 +40,9 @@ def api_club(datos=None, *, agenda=False):
         return json.load(respuesta)
 
 
-class FuenteRestringida(RuntimeError):
-    pass
-
-
 def comprobar_respuesta(respuesta, url):
-    if respuesta is None:
-        raise RuntimeError("La FAB no devolvió respuesta a la navegación")
+    comprobar_acceso(respuesta)
     estado = respuesta.status
-    if estado in (401, 403, 429) or respuesta.headers.get("cf-mitigated") == "challenge":
-        raise FuenteRestringida(f"Acceso restringido en la FAB (HTTP {estado})")
     origen, destino = urlsplit(url), urlsplit(respuesta.url)
     if estado != 200 or (destino.scheme, destino.netloc, unquote(destino.path).rstrip("/")) != (
         origen.scheme, origen.netloc, unquote(origen.path).rstrip("/")
@@ -82,6 +76,9 @@ def estados_fila(fila):
 def extraer_ficha_club(pagina, club, *, copia_manual=False):
     from lxml import html
     documento = html.fromstring(pagina, parser=html.HTMLParser(no_network=True))
+    if not copia_manual:
+        comprobar_verificacion(documento.xpath("string(//title)"),
+                               documento.xpath("boolean(//form[@id='challenge-form'] | //*[@id='challenge-running'])"))
     if copia_manual:
         ids = documento.xpath("//@id")
         if len(set(ids)) != len(ids):
@@ -149,7 +146,7 @@ def opcion_unica(opciones, nombre):
 
 async def leer_grupo(pagina, url, categoria, fase, grupo):
     # Postbacks nativos de Web Forms. Se comprueba cada respuesta y el contexto final.
-    respuesta = await pagina.goto(url, wait_until="domcontentloaded")
+    respuesta = await abrir_pagina(pagina, url)
     comprobar_respuesta(respuesta, url)
     selecciones = []
     for campo, nombre in (("DDLCategorias", categoria), ("DDLFases", fase), ("DDLGrupos", grupo)):
@@ -160,9 +157,8 @@ async def leer_grupo(pagina, url, categoria, fase, grupo):
         )
         valor = opcion_unica(opciones, nombre)
         if await selector.input_value() != valor:
-            async with pagina.expect_navigation(wait_until="domcontentloaded") as carga:
-                await selector.select_option(valor)
-            comprobar_respuesta(await carga.value, url)
+            respuesta = await enviar_postback(pagina, selector, valor, url)
+            comprobar_respuesta(respuesta, url)
         selecciones.append((selector, valor))
     for selector, valor in selecciones:
         if await selector.input_value() != valor:

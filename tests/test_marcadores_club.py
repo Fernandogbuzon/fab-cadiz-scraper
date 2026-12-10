@@ -181,6 +181,11 @@ class Recuperacion(unittest.IsolatedAsyncioTestCase):
             club.comprobar_respuesta(Mock(status=200, headers={}, url="https://otro.test"), URL)
         self.assertIsNone(club.SinRedirecciones().redirect_request(None, None, 302, "", {}, "https://otro.test"))
 
+    def test_ficha_con_challenge_http_200_se_clasifica_como_restriccion(self):
+        for aviso in ("<title>Just a moment...</title>", "<form id='challenge-form'></form>"):
+            with self.subTest(aviso=aviso), self.assertRaises(club.FuenteRestringida):
+                club.extraer_ficha_club(f"<html>{aviso}</html>", "ADESA 80")
+
     async def test_precheck_y_lista_vacia_no_arrancan_navegador_ni_escriben(self):
         with patch.object(club, "api_club", return_value={"partidos": []}) as api:
             await club.main()
@@ -306,6 +311,34 @@ class CalendarioEnNavegador(unittest.IsolatedAsyncioTestCase):
                     marcador[:] = puntos
                     with self.assertRaisesRegex(Exception, "Marcador (ilegible|incompleto)"):
                         await club.leer_grupo(pagina, URL, "Minibasket Masculino", "Regular", "GRUPO-B")
+            finally:
+                await navegador.close()
+
+    async def test_una_denegacion_vacia_en_la_entrada_o_el_postback_detiene_el_grupo(self):
+        from playwright.async_api import async_playwright
+
+        async with async_playwright() as pw:
+            navegador = await club.abrir_navegador(pw)
+            try:
+                for metodo in ("GET", "POST"):
+                    with self.subTest(metodo=metodo):
+                        pagina = await navegador.new_page()
+                        peticiones = []
+                        async def respuesta(ruta):
+                            self.assertEqual(ruta.request.url, URL)
+                            peticiones.append(ruta.request.method)
+                            if ruta.request.method == metodo:
+                                await ruta.fulfill(status=429, headers={"Retry-After": "7200"}, body="")
+                            else:
+                                await ruta.fulfill(content_type="text/html", body="""
+                                    <form method="post"><select name="form$DDLCategorias" onchange="this.form.submit()">
+                                    <option value="1">Otro</option><option value="2">Junior</option></select></form>""")
+                        await pagina.route("**/*", respuesta)
+                        with self.assertRaises(club.FuenteRestringida) as error:
+                            await club.leer_grupo(pagina, URL, "Junior", "Regular", "A")
+                        self.assertEqual(error.exception.retry_after, "7200")
+                        self.assertEqual(peticiones, ["GET"] if metodo == "GET" else ["GET", "POST"])
+                        await pagina.close()
             finally:
                 await navegador.close()
 
