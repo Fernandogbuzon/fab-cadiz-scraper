@@ -70,6 +70,18 @@ def leer_ficha_club(url, club):
     return extraer_ficha_club(pagina, club)
 
 
+def estados_fila(fila):
+    elementos = fila.xpath('descendant-or-self::*/@data-estado | descendant-or-self::*/@aria-label | '
+                           'descendant-or-self::*/@title | descendant-or-self::*[contains(concat(" ",normalize-space(@class)," ")," estado ")]')
+    return {(e if isinstance(e, str) else e.text_content()).strip().casefold() for e in elementos}
+
+
+def sin_resultado_definitivo(estados):
+    patron = (r"^(?:estado\s*:\s*)?(?:(?:partido|encuentro)\s+)?"
+              r"(?:cancelad[oa]|aplazad[oa]|suspendid[oa]|en juego|en curso|en directo|descanso|resultado provisional)\b")
+    return any(re.match(patron, re.sub(r"[-_]+", " ", estado)) for estado in estados)
+
+
 def extraer_ficha_club(pagina, club, *, copia_manual=False):
     from lxml import html
     documento = html.fromstring(pagina, parser=html.HTMLParser(no_network=True))
@@ -114,10 +126,12 @@ def extraer_ficha_club(pagina, club, *, copia_manual=False):
                         if copia_manual and completos:
                             raise ValueError("El marcador no es del club.")
                         continue
-                    estados = fila.xpath('descendant-or-self::*/@data-estado | descendant-or-self::*/@aria-label | '
-                                         'descendant-or-self::*/@title | .//*[contains(concat(" ",normalize-space(@class)," ")," estado ")]')
-                    cierre = any((e if isinstance(e, str) else e.text_content()).strip().casefold()
-                                 in {"finalizado", "partido finalizado", "resultado final"} for e in estados)
+                    estados = estados_fila(fila)
+                    if completos and sin_resultado_definitivo(estados):
+                        if copia_manual:
+                            raise ValueError("La copia incluye un marcador con un estado no definitivo.")
+                        completos = False
+                    cierre = bool(estados & {"finalizado", "partido finalizado", "resultado final"})
                     filas.append(dict(local=local, visitante=visitante, fecha=celdas[4].xpath("string(strong/text()[1])").strip(),
                                       jornada=jornada.xpath("string(h5)").strip(), es_resultado=completos,
                                       marcador_local=int(ml) if completos else None, marcador_visitante=int(mv) if completos else None,

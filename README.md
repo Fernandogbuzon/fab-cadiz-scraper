@@ -166,3 +166,44 @@ que identifican su competición, grupo y jornada. Revisa los marcadores antes
 del segundo comando. El trabajo coteja las filas con los pendientes de CLUB,
 omite las que ya no tienen un partido pendiente y publica los marcadores
 confirmados en una transacción. Si la identidad es ambigua, pide revisar el lote.
+
+### Conservar las temporadas y restaurarlas en D1
+
+El archivo SQLite reúne los clubes, sus equipos, las competiciones, sus categorías
+y grupos, los partidos y las clasificaciones. Conserva los UUID y la clave de
+cada partido. La web y sus tareas continúan utilizando sus conexiones configuradas
+hasta que se adapte cada consumidor al nuevo origen.
+
+Con `psql` configurado para leer CENTRAL mediante libpq, ejecuta desde la raíz
+del repositorio en un directorio con espacio para la exportación. La cuenta
+necesita lectura de las siete tablas y permiso para ejecutar
+`public.fab_manifiesto_publico()`. Usa un nombre nuevo para cada edición.
+
+```sh
+mkdir -p archivo-local
+python scripts/exportar_central_publica.py archivo-local/exportacion
+python scripts/copia_publica.py crear archivo-local/exportacion archivo-local/temporadas.sqlite --manifiesto archivo-local/exportacion/manifiesto.json
+python scripts/copia_publica.py sql archivo-local/temporadas.sqlite archivo-local/temporadas.sql
+```
+
+La primera orden toma los datos y el manifiesto en una misma lectura de
+PostgreSQL. La segunda coteja las huellas de las cinco tablas de referencia
+y de todos los grupos. La tercera produce SQL de restauración con índices.
+Con un binding `FAB` que apunte a una base D1 vacía dedicada a **resultados
+públicos**, la restauración se prueba con
+`wrangler d1 execute FAB --local --file archivo-local/temporadas.sql`.
+Comprueba en esa copia los recuentos por temporada y
+la consulta de un grupo antes de importar en una D1 remota. Guarda una copia
+independiente de cada cierre de temporada para poder restaurarla con SQLite.
+
+El mantenedor también puede aplicar una ficha oficial recortada al archivo local.
+Este comando comprueba club, competición, grupo, jornada, fecha y equipos.
+Una fila con cierre oficial explícito puede confirmarse el mismo día una vez
+iniciado el partido. Un tanteo sin esa marca conserva el margen de dos horas
+desde el inicio, o hasta el día siguiente cuando falta la hora. Una segunda
+aplicación del mismo marcador conserva la edición. Las clasificaciones
+proceden de su propia publicación federativa.
+
+```sh
+python scripts/aplicar_ficha_sqlite.py archivo-local/temporadas.sqlite ficha-recortada.html
+```
