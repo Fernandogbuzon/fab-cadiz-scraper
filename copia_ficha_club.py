@@ -26,7 +26,16 @@ def leer_entrada():
     return (evento.get("inputs") or {}).get("ficha_html")
 
 
-def preparar_lote(html, partidos, config):
+def temporada_partido(fecha, temporada):
+    if temporada != "auto":
+        return temporada
+    dia = fecha_iso(fecha)
+    if dia:
+        inicio = int(dia[:4]) - (int(dia[5:7]) < 7)
+        return f"{inicio}-{inicio + 1}"
+
+
+def preparar_lote(html, partidos, config, *, incluir_cierre=False):
     if not isinstance(html, str) or not html.strip() or len(html.encode("utf-8")) > MAX_BYTES_COPIA:
         raise CopiaInvalida("Falta el fragmento HTML o supera los 40.000 bytes.")
     ficha = config["club_results_url"]
@@ -45,26 +54,19 @@ def preparar_lote(html, partidos, config):
         if forma.scheme == "https" and forma.netloc == "www.andaluzabaloncesto.org" and not forma.query and not forma.fragment and ruta:
             competiciones[slugify(unquote(ruta[2]))].add(ruta[1])
     candidatos = defaultdict(lambda: defaultdict(list))
+    grupos_candidatos = defaultdict(set)
     for partido in partidos:
-        temporada = config["season"]
-        if temporada == "auto":
-            fecha = fecha_iso(partido["fecha"])
-            if not fecha:
-                continue
-            inicio = int(fecha[:4]) - (int(fecha[5:7]) < 7)
-            temporada = f"{inicio}-{inicio + 1}"
-        if partido["temporada"] == temporada and any(
+        temporada = temporada_partido(partido["fecha"], config["season"])
+        if temporada and partido["temporada"] == temporada and any(
             es_equipo_del_club(partido[lado], config["team_name"]) for lado in ("local", "visitante")
         ):
             contexto = tuple(slugify(partido[k]) for k in ("competicion", "categoria", "fase", "grupo"))
-            candidatos[contexto][clave_partido(partido)].append(partido)
+            candidatos[temporada, contexto][clave_partido(partido)].append(partido)
+            grupos_candidatos[temporada, contexto].add(partido["group_id"])
 
     lote = []
     omitidos = 0
     for (id_comp, competicion, categoria, fase, grupo), filas in grupos.items():
-        por_partido = candidatos[competicion, categoria, fase, grupo]
-        if len({p["group_id"] for partidos_grupo in por_partido.values() for p in partidos_grupo}) > 1:
-            raise CopiaInvalida("Varios grupos de CLUB tienen el mismo contexto federativo.")
         identidades = set()
         for fila in filas:
             clave = clave_partido(fila)
@@ -73,7 +75,11 @@ def preparar_lote(html, partidos, config):
             identidades.add(clave)
             if not fila["es_resultado"]:
                 continue
-            opciones = por_partido.get(clave)
+            temporada = temporada_partido(fila["fecha"], config["season"])
+            contexto = (temporada, (competicion, categoria, fase, grupo))
+            if len(grupos_candidatos[contexto]) > 1:
+                raise CopiaInvalida("Varios grupos de CLUB tienen el mismo contexto federativo.")
+            opciones = candidatos[contexto].get(clave)
             if not opciones:
                 omitidos += 1
                 continue
@@ -87,6 +93,8 @@ def preparar_lote(html, partidos, config):
             partido = opciones[0]
             resultado = {k: partido[k] for k in ("id", "group_id", "fecha", "local", "visitante")}
             resultado.update(marcador_local=fila["marcador_local"], marcador_visitante=fila["marcador_visitante"], fuente=ficha)
+            if incluir_cierre:
+                resultado["finalizado_explicito"] = fila["finalizado_explicito"]
             lote.append(resultado)
     if not lote and not omitidos:
         raise CopiaInvalida("El fragmento no contiene marcadores para comprobar.")

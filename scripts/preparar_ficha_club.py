@@ -11,7 +11,7 @@ RAIZ = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(RAIZ))
 from copia_ficha_club import MAX_BYTES_COPIA
-from marcadores_club import extraer_ficha_club
+from marcadores_club import estados_fila, extraer_ficha_club, sin_resultado_definitivo
 from scraper_common import es_equipo_del_club, fecha_iso
 
 ID = re.compile(r"calendarios|(?:pestana|capa)_(?:competicion_)?calendario_[0-9]+")
@@ -55,7 +55,8 @@ def preparar_ficha(pagina, fechas, club):
         fecha = celdas[4].xpath("string(strong/text()[1])").strip()
         local, ml, mv, visitante = (c.text_content().strip() for c in celdas[:4])
         if (fecha_iso(fecha) not in dias or not any(es_equipo_del_club(e, club) for e in (local, visitante))
-                or not all(re.fullmatch(r"[0-9]{1,3}", v) for v in (ml, mv))):
+                or not all(re.fullmatch(r"[0-9]{1,3}", v) for v in (ml, mv))
+                or sin_resultado_definitivo(estados_fila(fila))):
             continue
         cierres = []
         for el in fila.iter():
