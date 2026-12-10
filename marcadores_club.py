@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError
 from urllib.parse import unquote, urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
@@ -292,14 +293,35 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None):
     return errores
 
 
+async def abrir_navegador(pw):
+    # Actions proporciona Chrome estable. En local se usa el Chromium de Playwright.
+    return await pw.chromium.launch(channel=os.environ.get("FAB_CANAL_NAVEGADOR"))
+
+
 async def main(comprobar=False):
-    partidos = api_club()["partidos"]
+    archivo = os.environ.get("FAB_PENDIENTES_ARCHIVO")
+    if archivo and not comprobar:
+        if Path(archivo).name != archivo or not archivo.startswith("fab-pendientes-"):
+            raise ValueError("Nombre de archivo temporal de candidatos no válido")
+        ruta = Path(os.environ["RUNNER_TEMP"]) / archivo
+        try:
+            partidos = json.loads(ruta.read_text(encoding="utf-8"))
+        finally:
+            ruta.unlink(missing_ok=True)
+    else:
+        partidos = api_club()["partidos"]
     if not isinstance(partidos, list):
         raise ValueError("Respuesta de CLUB sin lista de partidos")
     if comprobar:
         print(f"{len(partidos)} partidos pendientes en CLUB")
         if os.environ.get("GITHUB_OUTPUT"):
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as salida:
+                if partidos and os.environ.get("RUNNER_TEMP"):
+                    # NamedTemporaryFile crea un archivo privado y único para esta ejecución.
+                    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.environ["RUNNER_TEMP"],
+                                            prefix="fab-pendientes-", delete=False) as temporal:
+                        json.dump(partidos, temporal, ensure_ascii=False)
+                    salida.write(f"archivo={Path(temporal.name).name}\n")
                 salida.write(f"pendientes={'true' if partidos else 'false'}\n")
         return
     if not partidos:
@@ -314,7 +336,7 @@ async def main(comprobar=False):
             if pagina is None:
                 from playwright.async_api import async_playwright
                 pw = await recursos.enter_async_context(async_playwright())
-                navegador = await pw.chromium.launch()
+                navegador = await abrir_navegador(pw)
                 recursos.push_async_callback(navegador.close)
                 pagina = await navegador.new_page(locale="es-ES", timezone_id="Europe/Madrid")
                 pagina.set_default_timeout(15_000)
