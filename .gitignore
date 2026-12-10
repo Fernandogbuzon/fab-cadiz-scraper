@@ -16,6 +16,7 @@ scraper_log.txt
 # Entorno local
 .env
 .scraper-pending.json
+.fab-pausa.json
 archivo-local/
 
 # intentos_resultados.json es un respaldo local; CI persiste solo en Supabase.
