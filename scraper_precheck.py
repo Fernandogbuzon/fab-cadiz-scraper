@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from scraper_config import cargar_config
-from scraper_schedule import MADRID, parse_timestamp, pending_matches, utc_now
+from scraper_schedule import MADRID, kickoff_at, parse_timestamp, pending_matches, utc_now
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PAGE_SIZE = 500
@@ -98,7 +98,7 @@ def fetch_context(cfg: dict, now=None) -> tuple[list[dict], dict]:
     if not matches:
         return [], {}
     retries = {}
-    keys = sorted({match["match_key"] for match in matches})
+    keys = sorted({match["match_key"] for match in matches if kickoff_at(match) is not None})
     # Bound URL length; seasonal keys can be several hundred characters long.
     for index in range(0, len(keys), 20):
         quoted = [json.dumps(key, ensure_ascii=False) for key in keys[index:index + 20]]
