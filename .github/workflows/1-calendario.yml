@@ -8,6 +8,15 @@ on:
     - cron: '47 23 * * *'
       timezone: Europe/Madrid
   workflow_dispatch:
+    inputs:
+      destino:
+        description: Dónde guardar los partidos de esta pasada
+        type: choice
+        default: automatico
+        options:
+          - automatico
+          - central
+          - temporada-provincial-sqlite
 
 permissions:
   contents: read
@@ -28,6 +37,7 @@ jobs:
       TZ: Europe/Madrid
       FAB_PAUSA_ARCHIVO: .fab-pausa.json
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      DESTINO_CALENDARIO: ${{ inputs.destino || vars.FAB_CALENDARIO_DESTINO || 'automatico' }}
 
     steps:
       - name: Checkout
@@ -39,12 +49,18 @@ jobs:
         with:
           operacion: comprobar
 
-      - name: Comprobar disponibilidad de CENTRAL
-        if: steps.pausa.outputs.permitido == 'true'
+      - name: Elegir el destino y comprobar la disponibilidad de CENTRAL
+        id: central
+        if: steps.pausa.outputs.permitido == 'true' && env.DESTINO_CALENDARIO != 'temporada-provincial-sqlite'
         env:
           CENTRAL_SUPABASE_URL: ${{ secrets.CENTRAL_SUPABASE_URL }}
           CENTRAL_SUPABASE_SERVICE_KEY: ${{ secrets.CENTRAL_SUPABASE_SERVICE_KEY }}
-        run: python3 scraper_precheck.py --comprobar-central
+        run: |
+          case "$DESTINO_CALENDARIO" in
+            automatico) python3 scraper_precheck.py --destino-calendario ;;
+            central) python3 scraper_precheck.py --comprobar-central && echo 'destino=central' >> "$GITHUB_OUTPUT" ;;
+            *) echo 'Destino de calendario desconocido.' >&2; exit 1 ;;
+          esac
 
       - name: Setup Python
         if: steps.pausa.outputs.permitido == 'true'
@@ -68,7 +84,7 @@ jobs:
 
       - name: Ejecutar scraper completo
         id: scraping
-        if: steps.pausa.outputs.permitido == 'true'
+        if: steps.central.outputs.destino == 'central'
         env:
           CENTRAL_SUPABASE_URL: ${{ secrets.CENTRAL_SUPABASE_URL }}
           CENTRAL_SUPABASE_SERVICE_KEY: ${{ secrets.CENTRAL_SUPABASE_SERVICE_KEY }}
@@ -76,18 +92,62 @@ jobs:
           xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" \
             python scraper_competicion.py
 
+      - name: Leer la temporada provincial y guardar los resultados en SQLite
+        id: provincial
+        if: >-
+          steps.pausa.outputs.permitido == 'true' &&
+          (env.DESTINO_CALENDARIO == 'temporada-provincial-sqlite' || steps.central.outputs.destino == 'temporada-provincial-sqlite')
+        run: |
+          xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" \
+            python scraper_competicion.py --temporada-sqlite "$RUNNER_TEMP/temporada.sqlite"
+
       - name: Conservar la pausa solicitada por la FAB
         if: always() && env.FAB_PAUSA_NUEVA == 'true'
         uses: ./.github/actions/pausa-fab
         with:
           operacion: guardar
 
+      - name: Contar los partidos provinciales guardados y exportar los marcadores
+        id: exportar
+        if: >-
+          !cancelled() && (steps.provincial.outcome == 'success' || steps.provincial.outcome == 'failure')
+        run: |
+          cd "$RUNNER_TEMP"
+          if [[ -s temporada.sqlite ]]; then
+            filas=$(python -c 'import sqlite3; print(sqlite3.connect("file:temporada.sqlite?mode=ro", uri=True).execute("SELECT COUNT(*) FROM partidos").fetchone()[0])')
+            echo "Partidos en la captura provincial: $filas." >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$filas" != 0 ]]; then
+              python "$GITHUB_WORKSPACE/scripts/exportar_resultados_temporada.py" temporada.sqlite resultados.csv
+              echo 'con_partidos=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Conservar la captura provincial de esta ejecución
+        if: ${{ !cancelled() && steps.exportar.outputs.con_partidos == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cadiz-temporada-${{ steps.provincial.outcome }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/temporada.sqlite
+            ${{ runner.temp }}/resultados.csv
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Resumen
         if: always()
+        env:
+          HABILITADO: ${{ steps.pausa.outputs.permitido }}
+          CENTRAL: ${{ steps.scraping.outcome }}
+          PROVINCIAL: ${{ steps.provincial.outcome }}
         run: |
           echo "### Calendario general" >> "$GITHUB_STEP_SUMMARY"
           echo "**Hora España:** $(date '+%d/%m/%Y %H:%M')" >> "$GITHUB_STEP_SUMMARY"
           echo "**Estado:** ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$HABILITADO" != true ]]; then
+            echo 'Se omitió la consulta a la FAB. Comprueba el registro de la pausa.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Pasada de CENTRAL: $CENTRAL. Captura provincial en SQLite: $PROVINCIAL." >> "$GITHUB_STEP_SUMMARY"
+          fi
           echo "Ejecuciones diarias a las 12:17 y 23:47 (Europe/Madrid)." >> "$GITHUB_STEP_SUMMARY"
 
   avisar-al-club:

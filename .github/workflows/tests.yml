@@ -61,3 +61,5 @@ jobs:
           python -m pip install 'playwright>=1.40.0'
           python -m unittest discover -s tests -p test_marcadores_club.py -v
           python -m unittest discover -s tests -p test_browser_efficiency.py -v
+          python -m unittest discover -s tests -p test_lector_provincial.py -v
+          python -m unittest discover -s tests -p test_importar_calendarios_guardados.py -v

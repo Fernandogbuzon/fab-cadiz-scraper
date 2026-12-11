@@ -1,8 +1,45 @@
 # FAB Cádiz scraper
 
-Scraping de calendarios y resultados de las competiciones de `team_config.json`,
-con persistencia en Supabase Central. No necesita servicios nuevos ni cambios de
-esquema para la programación adaptativa.
+El proyecto sigue los calendarios de ADESA en CENTRAL y permite guardar la
+temporada provincial de Cádiz en un archivo SQLite con los partidos de todos
+los clubes.
+
+## Resultados de todos los clubes de Cádiz
+
+El calendario provincial parte del índice público de Cádiz. Recorre las
+competiciones, categorías, fases y grupos publicados para la temporada de
+`team_config.json`. Usa un navegador en serie y comparte la pausa de acceso
+con los demás lectores. Un rechazo de la FAB detiene la pasada. Los grupos ya
+guardados se pueden consultar aunque la pasada termine con incidencias.
+
+En el workflow **1. Calendario**, el destino predeterminado `automatico`
+comprueba CENTRAL y usa SQLite si Supabase devuelve HTTP 402. También puedes
+elegir `central` o `temporada-provincial-sqlite`. Ambos destinos comparten la
+pausa de la FAB. La variable de repositorio `FAB_CALENDARIO_DESTINO` elige
+el destino de las dos pasadas programadas existentes. Cuando se guarda en
+SQLite, el workflow adjunta la base durante 30 días. El nombre del artefacto
+indica si la pasada terminó correctamente o falló; el resumen de cada turno
+identifica las consultas omitidas por una pausa.
+Cada ejecución de Actions genera su propia captura. Para conservar y actualizar
+una misma base durante la temporada, guarda el SQLite y vuelve a usar su ruta.
+
+Con Python 3.12 y Chromium de Playwright, se puede inicializar la temporada
+con una copia pública de CENTRAL y cotejar calendarios HTML oficiales ya guardados.
+Pasa las capturas juntas para detectar discrepancias entre ellas. El importador
+funciona sin conexión, conserva los identificadores de CENTRAL y escribe en el
+informe los archivos rechazados y las actas que requieren revisión.
+
+```sh
+python scripts/importar_calendarios_guardados.py --temporada 2026-2027 \
+  --semilla ligas.sqlite --base cadiz.sqlite capturas/*.html > informe.json
+python scripts/exportar_resultados_temporada.py cadiz.sqlite resultados.csv
+```
+
+El CSV ordena los marcadores por fecha de partido, del más reciente al más
+antiguo. `origen_marcador` distingue los resultados heredados de CENTRAL de
+los leídos en la FAB. Las fechas cubiertas dependen de las capturas disponibles.
+Para una pasada desde el índice en el entorno habitual del scraper, el comando
+es `python scraper_competicion.py --temporada-sqlite cadiz.sqlite`.
 
 ## Categorías y equipos de ADESA 80
 

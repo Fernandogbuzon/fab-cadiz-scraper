@@ -61,6 +61,20 @@ def comprobar_central() -> None:
     read_page("matches", {"select": "match_key", "limit": "0"})
 
 
+def elegir_destino_calendario() -> None:
+    """Un 402 del almacén habilita una captura provincial en la misma pasada."""
+    try:
+        comprobar_central()
+        destino = "central"
+    except CentralRestringida as error:
+        print(error)
+        destino = "temporada-provincial-sqlite"
+    print(f"Destino de esta pasada de calendario: {destino}.")
+    if salida := os.environ.get("GITHUB_OUTPUT"):
+        with open(salida, "a", encoding="utf-8") as archivo:
+            archivo.write(f"destino={destino}\n")
+
+
 def rest_rows(table: str, params: dict[str, str]) -> list[dict]:
     """Read every page with a stable ordering, rather than silently stopping at 1000."""
     rows = []
@@ -144,9 +158,14 @@ def main() -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Comprobar la base federativa y detectar resultados pendientes.")
-    parser.add_argument("--comprobar-central", action="store_true", help="Comprobar sólo el acceso a CENTRAL.")
+    modo = parser.add_mutually_exclusive_group()
+    modo.add_argument("--comprobar-central", action="store_true", help="Comprobar sólo el acceso a CENTRAL.")
+    modo.add_argument("--destino-calendario", action="store_true", help="Elegir el almacén de la pasada general.")
     try:
-        if parser.parse_args().comprobar_central:
+        args = parser.parse_args()
+        if args.destino_calendario:
+            elegir_destino_calendario()
+        elif args.comprobar_central:
             comprobar_central()
         else:
             main()

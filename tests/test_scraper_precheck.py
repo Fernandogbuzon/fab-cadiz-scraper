@@ -81,6 +81,21 @@ class RestRowsTests(unittest.TestCase):
         self.assertEqual(parse_qs(urlparse(consulta.full_url).query), {"select": ["match_key"], "limit": ["0"]})
         self.assertIsNone(consulta.get_header("Prefer"))
 
+    def test_calendar_storage_selection_uses_sqlite_only_for_a_central_402(self):
+        quota = HTTPError("https://example.invalid/", 402, "Payment Required", {}, io.BytesIO())
+        forbidden = HTTPError("https://example.invalid/", 403, "Forbidden", {}, io.BytesIO())
+        with tempfile.TemporaryDirectory() as carpeta:
+            salida = Path(carpeta) / "github-output"
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(salida)}), patch.object(
+                precheck, "urlopen", side_effect=[Response([]), quota, forbidden]
+            ) as request:
+                precheck.elegir_destino_calendario()
+                precheck.elegir_destino_calendario()
+                with self.assertRaises(HTTPError):
+                    precheck.elegir_destino_calendario()
+            self.assertEqual(request.call_count, 3)
+            self.assertEqual(salida.read_text().splitlines(), ["destino=central", "destino=temporada-provincial-sqlite"])
+
     def test_402_is_identified_without_logging_raw_provider_content(self):
         for reason, label in (("exceed_egress_quota", "transferencia"), ("overdue_payment", "HTTP 402")):
             body = io.BytesIO(json.dumps({"message": reason + " unexpected-provider-detail"}).encode())
