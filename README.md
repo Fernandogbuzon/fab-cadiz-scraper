@@ -24,9 +24,13 @@ encuentros, los resultados y las huellas de verificación se publican juntos.
 Una pasada completa puede incorporar partidos. Si algunos grupos quedan pendientes
 de revisión, una lectura que haya terminado puede aportar los marcadores de encuentros
 ya publicados cuya identidad se haya comprobado. Una denegación de acceso interrumpe
-la publicación del calendario. El recuperador de ADESA aprovecha las confirmaciones
-de CLUB para adelantar esos marcadores. Las publicaciones comprueban la edición
-anterior y conservan cualquier acta que ya tuviera tanteo.
+la publicación del calendario. El recuperador de ADESA adelanta los marcadores
+aceptados por CLUB. Si la misma ficha de la FAB muestra encuentros terminados
+entre otros clubes, comprueba su grupo, jornada, fecha y equipos contra los
+partidos pendientes de la edición provincial. Esto aprovecha la consulta ya
+realizada. Si la FAB deniega el acceso en ese turno, se descarta ese lote de la
+ficha. Las publicaciones comprueban la edición anterior y conservan cualquier
+acta que ya tuviera tanteo.
 
 La web muestra la edición provincial en [Resultados de Cádiz](https://adesa80.com/resultados/cadiz).
 La fecha más reciente de partido y la de publicación de la copia se muestran por separado.

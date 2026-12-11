@@ -11,6 +11,9 @@ import unicodedata
 from datetime import datetime
 
 
+CONTACTO = re.compile(r"@|(?:https?://|www\.|tel:|mailto:)|(?<!\d)(?:\+34[ -]?)?[6789](?:[ .-]?\d){8}(?!\d)", re.I)
+
+
 def slugify(text: str) -> str:
     text = unicodedata.normalize("NFD", text or "")
     text = text.encode("ascii", "ignore").decode("ascii")

@@ -16,7 +16,6 @@ RAIZ = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(RAIZ))
 
-from marcadores_club import abrir_navegador
 from scraper_common import competition_storage_slug, extraer_partidos_pagina, fecha_iso, slugify
 from scripts.temporada_provincial import AlmacenTemporada, ronda
 
@@ -187,6 +186,7 @@ def cotejar(lecturas):
 
 
 async def importar(args):
+    from marcadores_club import abrir_navegador
     from playwright.async_api import Error as ErrorNavegador, async_playwright
 
     competition_storage_slug("cadiz", args.temporada)

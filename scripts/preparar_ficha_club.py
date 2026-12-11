@@ -12,12 +12,11 @@ if __name__ == "__main__":
     sys.path.insert(0, str(RAIZ))
 from copia_ficha_club import MAX_BYTES_COPIA, preparar_lote
 from marcadores_club import estados_fila, extraer_ficha_club, sin_resultado_definitivo
-from scraper_common import es_equipo_del_club, fecha_iso
+from scraper_common import CONTACTO, es_equipo_del_club, fecha_iso
 
 ID = re.compile(r"calendarios|(?:pestana|capa)_(?:competicion_)?calendario_[0-9]+")
 ETIQUETAS = {"html", "body", "div", "article", "header", "h4", "h5", "table", "tbody", "tr", "td", "strong", "span", "i"}
 CIERRES = {"finalizado", "partido finalizado", "resultado final"}
-CONTACTO = re.compile(r"@|(?:https?://|www\.|tel:|mailto:)|(?<!\d)(?:\+34[ -]?)?[6789](?:[ .-]?\d){8}(?!\d)", re.I)
 
 
 def preparar_ficha(pagina, fechas, club):

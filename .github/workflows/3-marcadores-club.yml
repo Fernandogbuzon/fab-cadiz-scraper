@@ -22,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       recibos: ${{ steps.subir_recibos.outputs.artifact-id }}
+      ficha: ${{ steps.subir_ficha.outputs.artifact-id }}
     timeout-minutes: ${{ vars.FAB_D1_MARCADORES == '1' && 25 || 18 }}
     env:
       FAB_RITMO_CLUB: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '37 9,13,17,21 * * *') && 'general' || 'rapido' }}
@@ -71,6 +72,7 @@ jobs:
           FAB_MARCADORES_TOKEN: ${{ secrets.FAB_MARCADORES_TOKEN }}
           FAB_D1_MARCADORES: ${{ vars.FAB_D1_MARCADORES }}
           FAB_RECIBOS_PROVINCIA: ${{ runner.temp }}/recibos-club.json
+          FAB_FICHA_PROVINCIAL: ${{ runner.temp }}/ficha-provincial.json
         run: python marcadores_club.py
       - name: Compartir la nueva pausa de acceso a la FAB
         if: always() && env.FAB_PAUSA_NUEVA == 'true'
@@ -128,55 +130,105 @@ jobs:
           path: ${{ runner.temp }}/recibos-club.json
           if-no-files-found: error
           retention-days: 7
+      - name: Conservar los marcadores de otros clubes de la ficha consultada
+        id: subir_ficha
+        if: >-
+          !cancelled() && github.ref == 'refs/heads/main' && steps.pausa.outputs.permitido == 'true' &&
+          env.FAB_PAUSA_NUEVA != 'true' && steps.confirmar.outcome == 'success' &&
+          steps.confirmar.outputs.ficha_provincial == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ficha-provincial-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ficha-provincial.json
+          if-no-files-found: error
+          retention-days: 7
 
   preparar-web:
     needs: recuperar
     if: >-
       !cancelled() && github.repository == 'Fernandogbuzon/fab-cadiz-scraper' &&
-      github.ref == 'refs/heads/main' && needs.recuperar.outputs.recibos != ''
+      github.ref == 'refs/heads/main' && (needs.recuperar.outputs.recibos != '' || needs.recuperar.outputs.ficha != '')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       paquete: ${{ steps.paquete.outputs.artifact-id }}
-      temporada: ${{ steps.edicion.outputs.temporada }}
+      temporada: ${{ steps.configuracion.outputs.temporada }}
       arbol_anterior: ${{ steps.edicion.outputs.arbol_anterior }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Leer la temporada configurada
+        id: configuracion
+        run: |
+          temporada=$(python3 -c 'import json; print(json.load(open("team_config.json"))["season"])')
+          [[ "$temporada" =~ ^[0-9]{4}-[0-9]{4}$ ]]
+          echo "temporada=$temporada" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           ref: datos-cadiz
+          sparse-checkout: temporadas/${{ steps.configuracion.outputs.temporada }}
           path: datos-publicados
           persist-credentials: false
       - name: Descargar los recibos de esta ejecución
+        if: needs.recuperar.outputs.recibos != ''
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.recuperar.outputs.recibos }}
           path: ${{ runner.temp }}/recibos
           merge-multiple: true
-      - name: Aplicar los recibos sobre la edición vigente
+      - name: Identificar la edición vigente
         id: edicion
+        env:
+          TEMPORADA: ${{ steps.configuracion.outputs.temporada }}
         run: |
-          temporada=$(python3 -c 'import json; print(json.load(open("team_config.json"))["season"])')
-          [[ "$temporada" =~ ^[0-9]{4}-[0-9]{4}$ ]]
-          carpeta="temporadas/$temporada"
-          arbol=$(git -C datos-publicados rev-parse "HEAD:$carpeta")
+          arbol=$(git -C datos-publicados rev-parse "HEAD:temporadas/$TEMPORADA")
+          echo "arbol_anterior=$arbol" >> "$GITHUB_OUTPUT"
+      - name: Aplicar los recibos de CLUB
+        id: aplicar_recibos
+        if: needs.recuperar.outputs.recibos != ''
+        env:
+          TEMPORADA: ${{ steps.configuracion.outputs.temporada }}
+        run: |
           python3 scripts/aplicar_recibos_provinciales.py --datos datos-publicados --archivo "$RUNNER_TEMP/recibos/recibos-club.json"
+          git -C datos-publicados add -- "temporadas/$TEMPORADA"
+      - name: Descargar los marcadores de la ficha de esta ejecución
+        if: needs.recuperar.outputs.ficha != ''
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.recuperar.outputs.ficha }}
+          path: ${{ runner.temp }}/ficha
+          merge-multiple: true
+      - name: Cotejar los marcadores de la ficha con los partidos de la edición
+        id: aplicar_ficha
+        if: needs.recuperar.outputs.ficha != ''
+        run: python3 scripts/aplicar_ficha_provincial.py --datos datos-publicados --archivo "$RUNNER_TEMP/ficha/ficha-provincial.json"
+      - name: Seleccionar la edición validada
+        id: cambios
+        if: >-
+          !cancelled() && (steps.aplicar_recibos.outcome == 'success' || steps.aplicar_ficha.outcome == 'success')
+        env:
+          TEMPORADA: ${{ steps.configuracion.outputs.temporada }}
+          ESTADO_FICHA: ${{ steps.aplicar_ficha.outcome }}
+        run: |
+          carpeta="temporadas/$TEMPORADA"
+          if [[ "$ESTADO_FICHA" == failure ]]; then
+            # El índice conserva exactamente la edición validada con los recibos de CLUB.
+            git -C datos-publicados restore --worktree -- "$carpeta"
+          fi
           if [[ -n "$(git -C datos-publicados status --porcelain -- "$carpeta")" ]]; then
-            echo "temporada=$temporada" >> "$GITHUB_OUTPUT"
-            echo "arbol_anterior=$arbol" >> "$GITHUB_OUTPUT"
+            echo 'nuevos=true' >> "$GITHUB_OUTPUT"
           fi
       - name: Transferir al publicador la nueva edición verificada
         id: paquete
-        if: steps.edicion.outputs.temporada != ''
+        if: ${{ !cancelled() && steps.cambios.outcome == 'success' && steps.cambios.outputs.nuevos == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: cadiz-web-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            datos-publicados/temporadas/${{ steps.edicion.outputs.temporada }}/temporada.sqlite.gz
-            datos-publicados/temporadas/${{ steps.edicion.outputs.temporada }}/resultados.json
-            datos-publicados/temporadas/${{ steps.edicion.outputs.temporada }}/huellas.json
+            datos-publicados/temporadas/${{ steps.configuracion.outputs.temporada }}/temporada.sqlite.gz
+            datos-publicados/temporadas/${{ steps.configuracion.outputs.temporada }}/resultados.json
+            datos-publicados/temporadas/${{ steps.configuracion.outputs.temporada }}/huellas.json
           if-no-files-found: error
           retention-days: 7
 
