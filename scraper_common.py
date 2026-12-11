@@ -145,13 +145,13 @@ def parse_fecha_hora(fecha: str, hora: str = "") -> datetime:
         return datetime(2000, 1, 1)
 
 
-async def extraer_partidos_pagina(page) -> list[dict]:
-    """Extrae todos los partidos del calendario visible."""
+async def extraer_partidos_pagina(page, *, calendario_guardado=None) -> list[dict]:
+    """Lee el DOM visible o un calendario local en un documento inerte sin navegar."""
     partidos = await page.evaluate("""
-        () => {
+        guardado => {
             const resultados = [];
-
-            const calendarioTab = document.getElementById('calendario');
+            const fuente = guardado === null ? document : new DOMParser().parseFromString(guardado, 'text/html');
+            const calendarioTab = fuente.getElementById('calendario');
             if (!calendarioTab) throw new Error('La FAB no devolvió el calendario del grupo');
 
             const headers = calendarioTab.querySelectorAll('header.nombre_tabla');
@@ -216,7 +216,7 @@ async def extraer_partidos_pagina(page) -> list[dict]:
 
             return resultados;
         }
-    """)
+    """, calendario_guardado)
     for partido in partidos:
         estados = partido.pop("estados")
         if sin_resultado_definitivo(estados):
