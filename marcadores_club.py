@@ -196,7 +196,7 @@ def turno_actual():
     return ahora.date().toordinal() * 4 + sum(ahora.hour >= hora for hora in (9, 13, 17, 21)) - 1
 
 
-def entregar_coincidencias(candidatos, filas, fuente, publicar, errores, *, confirmados_ficha=None):
+def entregar_coincidencias(candidatos, filas, fuente, publicar, errores, *, confirmados_ficha=None, recibos_web=None):
     guardados = 0
     sin_confirmar = []
     por_partido = defaultdict(list)
@@ -232,13 +232,18 @@ def entregar_coincidencias(candidatos, filas, fuente, publicar, errores, *, conf
             guardados += 1
             if confirmados_ficha is not None:
                 confirmados_ficha.append((candidato, fila, resultado))
+            if recibos_web is not None:
+                # La web acepta el mismo recibo que CLUB y coteja también la jornada de su edición vigente.
+                recibos_web.append(dict(resultado, jornada=candidato.get("jornada"), jornada_fab=fila.get("jornada"),
+                                        finalizado_explicito=fila.get("finalizado_explicito") is True))
             print(f"{candidato['id']}: confirmado {local}–{visitante} en {fuente}")
         except Exception as error:
             errores.append(f"Error al entregar {candidato['id']}: {error}")
     return guardados, sin_confirmar
 
 
-async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=False, agenda=None, carpeta_d1=None):
+async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=False, agenda=None, carpeta_d1=None,
+                    recibos_web=None):
     urls = defaultdict(list)
     for url in config["competitions"]:
         forma = urlsplit(url)
@@ -283,7 +288,7 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=
             referencia = (ruta[-2].removeprefix("delegacion-competicion-"), slugify(unquote(ruta[-1])),
                           slugify(categoria), slugify(fase), slugify(grupo))
             entregados, candidatos = entregar_coincidencias(candidatos, por_grupo.get(referencia, []), ficha, publicar,
-                                                           errores, confirmados_ficha=confirmados_ficha)
+                                                           errores, confirmados_ficha=confirmados_ficha, recibos_web=recibos_web)
             guardados += entregados
         if candidatos and not solo_ficha:
             pendientes[contexto] = candidatos
@@ -318,7 +323,8 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=
         except Exception as error:
             errores.append(f"{contexto}: {error}")
             continue
-        entregados, sin_confirmar = entregar_coincidencias(candidatos, filas, contexto[0], publicar, errores)
+        entregados, sin_confirmar = entregar_coincidencias(candidatos, filas, contexto[0], publicar, errores,
+                                                           recibos_web=recibos_web)
         guardados += entregados
         for candidato in sin_confirmar:
             print(f"{candidato['id']}: sin marcador confirmado en el grupo consultado")
@@ -402,6 +408,8 @@ async def main(comprobar=False):
                 pagina.set_default_timeout(15_000)
             return await leer_grupo(pagina, *contexto)
 
+        destino_web = os.environ.get("FAB_RECIBOS_PROVINCIA")
+        recibos_web = [] if destino_web else None
         try:
             carpeta_d1 = None
             if os.environ.get("FAB_D1_MARCADORES") == "1":
@@ -410,7 +418,7 @@ async def main(comprobar=False):
                 else:
                     print("La entrega automática a D1 necesita el directorio temporal de Actions.")
             errores = await recuperar(partidos, config, leer, api_club, solo_ficha=ritmo in ("rapido", "reanudar"),
-                                      agenda=None if rapido else agenda, carpeta_d1=carpeta_d1)
+                                      agenda=None if rapido else agenda, carpeta_d1=carpeta_d1, recibos_web=recibos_web)
             for error in errores:
                 if isinstance(error, FuenteRestringida):
                     raise error
@@ -420,6 +428,13 @@ async def main(comprobar=False):
             if agenda is not None:
                 agenda.interrumpir_rapidos()
             raise
+        finally:
+            if recibos_web:
+                with Path(destino_web).open("x", encoding="utf-8") as salida:
+                    json.dump({"temporada": config["season"], "recibos": recibos_web}, salida, ensure_ascii=False)
+                if github_output := os.environ.get("GITHUB_OUTPUT"):
+                    with open(github_output, "a", encoding="utf-8") as salida:
+                        salida.write("recibos_web=true\n")
     if errores:
         raise RuntimeError("\n".join(map(str, errores)))
 

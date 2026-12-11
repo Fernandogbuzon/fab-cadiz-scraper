@@ -20,6 +20,8 @@ concurrency:
 jobs:
   recuperar:
     runs-on: ubuntu-latest
+    outputs:
+      recibos: ${{ steps.subir_recibos.outputs.artifact-id }}
     timeout-minutes: ${{ vars.FAB_D1_MARCADORES == '1' && 25 || 18 }}
     env:
       FAB_RITMO_CLUB: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '37 9,13,17,21 * * *') && 'general' || 'rapido' }}
@@ -68,6 +70,7 @@ jobs:
           FAB_CANAL_NAVEGADOR: chrome
           FAB_MARCADORES_TOKEN: ${{ secrets.FAB_MARCADORES_TOKEN }}
           FAB_D1_MARCADORES: ${{ vars.FAB_D1_MARCADORES }}
+          FAB_RECIBOS_PROVINCIA: ${{ runner.temp }}/recibos-club.json
         run: python marcadores_club.py
       - name: Compartir la nueva pausa de acceso a la FAB
         if: always() && env.FAB_PAUSA_NUEVA == 'true'
@@ -115,3 +118,76 @@ jobs:
           path: ${{ runner.temp }}/fab-d1-confirmados/*.html
           if-no-files-found: warn
           retention-days: 7
+
+      - name: Guardar los recibos de marcadores que CLUB ha aceptado
+        id: subir_recibos
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.confirmar.outputs.recibos_web == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: recibos-club-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/recibos-club.json
+          if-no-files-found: error
+          retention-days: 7
+
+  preparar-web:
+    needs: recuperar
+    if: >-
+      !cancelled() && github.repository == 'Fernandogbuzon/fab-cadiz-scraper' &&
+      github.ref == 'refs/heads/main' && needs.recuperar.outputs.recibos != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      paquete: ${{ steps.paquete.outputs.artifact-id }}
+      temporada: ${{ steps.edicion.outputs.temporada }}
+      arbol_anterior: ${{ steps.edicion.outputs.arbol_anterior }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: datos-cadiz
+          path: datos-publicados
+          persist-credentials: false
+      - name: Descargar los recibos de esta ejecución
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.recuperar.outputs.recibos }}
+          path: ${{ runner.temp }}/recibos
+          merge-multiple: true
+      - name: Aplicar los recibos sobre la edición vigente
+        id: edicion
+        run: |
+          temporada=$(python3 -c 'import json; print(json.load(open("team_config.json"))["season"])')
+          [[ "$temporada" =~ ^[0-9]{4}-[0-9]{4}$ ]]
+          carpeta="temporadas/$temporada"
+          arbol=$(git -C datos-publicados rev-parse "HEAD:$carpeta")
+          python3 scripts/aplicar_recibos_provinciales.py --datos datos-publicados --archivo "$RUNNER_TEMP/recibos/recibos-club.json"
+          if [[ -n "$(git -C datos-publicados status --porcelain -- "$carpeta")" ]]; then
+            echo "temporada=$temporada" >> "$GITHUB_OUTPUT"
+            echo "arbol_anterior=$arbol" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Transferir al publicador la nueva edición verificada
+        id: paquete
+        if: steps.edicion.outputs.temporada != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: cadiz-web-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            datos-publicados/temporadas/${{ steps.edicion.outputs.temporada }}/temporada.sqlite.gz
+            datos-publicados/temporadas/${{ steps.edicion.outputs.temporada }}/resultados.json
+            datos-publicados/temporadas/${{ steps.edicion.outputs.temporada }}/huellas.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publicar-web:
+    needs: preparar-web
+    if: ${{ !cancelled() && needs.preparar-web.outputs.paquete != '' }}
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/publicar-edicion-provincial.yml
+    with:
+      paquete: ${{ needs.preparar-web.outputs.paquete }}
+      temporada: ${{ needs.preparar-web.outputs.temporada }}
+      arbol_anterior: ${{ needs.preparar-web.outputs.arbol_anterior }}

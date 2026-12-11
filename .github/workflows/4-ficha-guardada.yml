@@ -20,7 +20,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: marcadores-club
+  group: scraper-escritura
+  queue: max
   cancel-in-progress: false
 
 jobs:
