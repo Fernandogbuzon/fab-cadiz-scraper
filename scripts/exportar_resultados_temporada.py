@@ -19,7 +19,7 @@ def exportar(base, destino):
         filas = db.execute("""
             SELECT temporada, fecha_iso, fecha, hora, competicion, categoria, fase, grupo,
                    jornada, local, marcador_local, marcador_visitante, visitante,
-                   origen_marcador, id
+                   origen_marcador, url_marcador, id
             FROM partidos
             WHERE es_resultado=1 AND marcador_local IS NOT NULL AND marcador_visitante IS NOT NULL
             ORDER BY NULLIF(fecha_iso, '') DESC, competicion, categoria, fase, grupo, jornada, local, id
