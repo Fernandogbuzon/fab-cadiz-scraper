@@ -23,6 +23,10 @@ jobs:
     timeout-minutes: 15
     outputs:
       scraping: ${{ steps.scraping.outcome }}
+      destino: ${{ steps.check.outputs.destino }}
+      paquete: ${{ steps.paquete.outputs.artifact-id }}
+      temporada: ${{ steps.check.outputs.temporada }}
+      arbol_anterior: ${{ steps.comprobar_provincia.outputs.arbol_anterior }}
     env:
       TZ: Europe/Madrid
       FAB_PAUSA_ARCHIVO: .fab-pausa.json
@@ -32,6 +36,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Comprobar la pausa de la FAB
         id: pausa
@@ -45,10 +51,73 @@ jobs:
         env:
           CENTRAL_SUPABASE_URL: ${{ secrets.CENTRAL_SUPABASE_URL }}
           CENTRAL_SUPABASE_SERVICE_KEY: ${{ secrets.CENTRAL_SUPABASE_SERVICE_KEY }}
-        run: python3 scraper_precheck.py
+        run: python3 scraper_precheck.py --respaldo-provincial
+
+      - name: Recuperar la edición provincial ante un HTTP 402 de CENTRAL
+        if: steps.check.outputs.destino == 'temporada-provincial-sqlite'
+        uses: actions/checkout@v4
+        with:
+          ref: datos-cadiz
+          path: datos-publicados
+          sparse-checkout: temporadas/${{ steps.check.outputs.temporada }}
+          persist-credentials: false
+
+      - name: Localizar la agenda de ADESA y los intentos provinciales de esta temporada
+        id: caches
+        if: steps.check.outputs.destino == 'temporada-provincial-sqlite'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TEMPORADA: ${{ steps.check.outputs.temporada }}
+        run: |
+          ultima_clave() {
+            local prefijo=$1 clave
+            clave=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/caches" \
+              -f ref="$GITHUB_REF" -f key="$prefijo" -f sort=created_at -f direction=desc -F per_page=1 \
+              --jq 'if .total_count == 0 and .actions_caches == [] then ""
+                    elif (.actions_caches[0].key | type) == "string" then .actions_caches[0].key
+                    else error("Índice de caché inválido") end')
+            [[ -z "$clave" || "$clave" =~ ^${prefijo}[0-9]+-[0-9]+$ ]]
+            echo "$2=$clave" >> "$GITHUB_OUTPUT"
+          }
+          ultima_clave fab-agenda-club-v1- agenda
+          ultima_clave "fab-intentos-provinciales-v1-$TEMPORADA-" intentos
+
+      - name: Recuperar la última agenda de ADESA en modo lectura
+        if: steps.caches.outputs.agenda != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: .fab-agenda-club.json
+          key: ${{ steps.caches.outputs.agenda }}
+          fail-on-cache-miss: true
+
+      - name: Recuperar los intentos del lector provincial
+        if: steps.caches.outputs.intentos != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: .fab-intentos-provinciales.json
+          key: ${{ steps.caches.outputs.intentos }}
+          fail-on-cache-miss: true
+
+      - name: Comprobar candidatos provinciales y acceso acreditado sin consultar la FAB
+        id: comprobar_provincia
+        if: steps.check.outputs.destino == 'temporada-provincial-sqlite'
+        env:
+          TEMPORADA: ${{ steps.check.outputs.temporada }}
+          HUELLA: ${{ hashFiles('.fab-intentos-provinciales.json') }}
+          CLAVE_INTENTOS: ${{ steps.caches.outputs.intentos }}
+          CLAVE_AGENDA: ${{ steps.caches.outputs.agenda }}
+        run: |
+          [[ -z "$CLAVE_INTENTOS" || -s .fab-intentos-provinciales.json ]]
+          [[ -z "$CLAVE_AGENDA" || -s .fab-agenda-club.json ]]
+          arbol=$(git -C datos-publicados rev-parse "HEAD:temporadas/$TEMPORADA")
+          echo "arbol_anterior=$arbol" >> "$GITHUB_OUTPUT"
+          echo "huella=$HUELLA" >> "$GITHUB_OUTPUT"
+          python3 scripts/turno_provincial.py comprobar --datos datos-publicados --temporada "$TEMPORADA" \
+            --base "$RUNNER_TEMP/turno-provincial.sqlite" --pausa "$FAB_PAUSA_ARCHIVO" \
+            --agenda .fab-agenda-club.json --intentos .fab-intentos-provinciales.json
 
       - name: Setup Python
-        if: steps.check.outputs.pendientes == 'true'
+        if: steps.check.outputs.pendientes == 'true' || steps.comprobar_provincia.outputs.pendientes == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -62,10 +131,16 @@ jobs:
           key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
 
       - name: Instalar dependencias de scraping
-        if: steps.check.outputs.pendientes == 'true'
+        if: steps.check.outputs.pendientes == 'true' || steps.comprobar_provincia.outputs.pendientes == 'true'
+        env:
+          DESTINO: ${{ steps.check.outputs.destino }}
         run: |
-          pip install -r requirements.txt
-          playwright install --with-deps chromium
+          if [[ "$DESTINO" == central ]]; then
+            python -m pip install -r requirements.txt
+            playwright install --with-deps chromium
+          else
+            python -m pip install -c requirements.txt playwright lxml
+          fi
 
       - name: Scraping de resultados
         id: scraping
@@ -78,30 +153,107 @@ jobs:
           xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" \
             python scraper_resultados.py 2>&1 | tee resultados.log
 
+      - name: Consultar los grupos provinciales con partidos pendientes
+        id: consultar_provincia
+        if: steps.pausa.outputs.permitido == 'true' && steps.comprobar_provincia.outputs.pendientes == 'true'
+        env:
+          TEMPORADA: ${{ steps.check.outputs.temporada }}
+          FAB_CANAL_NAVEGADOR: chrome
+        run: |
+          xvfb-run -a python scripts/turno_provincial.py consultar --datos datos-publicados --temporada "$TEMPORADA" \
+            --base "$RUNNER_TEMP/turno-provincial.sqlite" --pausa "$FAB_PAUSA_ARCHIVO" \
+            --agenda .fab-agenda-club.json --intentos .fab-intentos-provinciales.json
+
       - name: Conservar la pausa solicitada por la FAB
         if: always() && env.FAB_PAUSA_NUEVA == 'true'
         uses: ./.github/actions/pausa-fab
         with:
           operacion: guardar
 
+      - name: Guardar los intentos provinciales que hayan cambiado
+        if: >-
+          !cancelled() && steps.comprobar_provincia.outcome == 'success' &&
+          hashFiles('.fab-intentos-provinciales.json') != '' &&
+          hashFiles('.fab-intentos-provinciales.json') != steps.comprobar_provincia.outputs.huella
+        uses: actions/cache/save@v4
+        with:
+          path: .fab-intentos-provinciales.json
+          key: fab-intentos-provinciales-v1-${{ steps.check.outputs.temporada }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Transferir al publicador la edición provincial verificada
+        id: paquete
+        if: >-
+          !cancelled() && github.ref == 'refs/heads/main' && steps.pausa.outputs.permitido == 'true' &&
+          env.FAB_PAUSA_NUEVA != 'true' && steps.consultar_provincia.outcome == 'success' &&
+          steps.consultar_provincia.outputs.fuente_restringida == 'false' && steps.consultar_provincia.outputs.datos_cambiados == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cadiz-web-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            datos-publicados/temporadas/${{ steps.check.outputs.temporada }}/temporada.sqlite.gz
+            datos-publicados/temporadas/${{ steps.check.outputs.temporada }}/resultados.json
+            datos-publicados/temporadas/${{ steps.check.outputs.temporada }}/huellas.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
       - name: Resumen
         if: always()
+        env:
+          PERMITIDO: ${{ steps.pausa.outputs.permitido }}
+          DESTINO: ${{ steps.check.outputs.destino }}
+          NUM_CENTRAL: ${{ steps.check.outputs.num }}
+          NUM_PROVINCIA: ${{ steps.comprobar_provincia.outputs.num }}
+          MOTIVO: ${{ steps.comprobar_provincia.outputs.motivo }}
+          NUEVOS: ${{ steps.consultar_provincia.outputs.nuevos }}
+          RESTRINGIDA: ${{ steps.consultar_provincia.outputs.fuente_restringida }}
         run: |
-          echo "### Resultados" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Hora España:** $(date '+%d/%m/%Y %H:%M')" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Estado:** ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "**Partidos pendientes:** ${{ steps.check.outputs.num || 'sin comprobar' }}" >> "$GITHUB_STEP_SUMMARY"
-          if [ -f resultados.log ]; then
-            RESULT_COUNT=$(sed -n 's/^RESULT_COUNT=\([0-9][0-9]*\)$/\1/p' resultados.log | tail -n 1)
-            echo "**Resultados nuevos:** ${RESULT_COUNT:-no disponible}" >> "$GITHUB_STEP_SUMMARY"
-          elif [ "${{ steps.check.outcome }}" = "success" ] && [ "${{ steps.check.outputs.pendientes }}" = "false" ]; then
-            echo "No hay consultas pendientes; no se ha instalado ni iniciado el navegador." >> "$GITHUB_STEP_SUMMARY"
-          fi
+          {
+            echo "### Resultados"
+            echo "Hora de Madrid: $(date '+%d/%m/%Y %H:%M'). Estado del turno: ${{ job.status }}."
+            if [[ "$PERMITIDO" != true ]]; then
+              echo 'Consulta omitida. Comprueba el registro de la pausa de la FAB.'
+            elif [[ "$DESTINO" == temporada-provincial-sqlite ]]; then
+              echo "CENTRAL respondió HTTP 402. Partidos provinciales candidatos: ${NUM_PROVINCIA:-sin comprobar}."
+              case "$MOTIVO" in
+                sin_acceso_acreditado) echo 'Recuento local. Se espera una lectura correcta de la FAB registrada por ADESA.' ;;
+                sin_pendientes) echo 'Ningún candidato para esta franja. Sin consulta a la FAB.' ;;
+                pausa_vigente) echo 'La FAB sigue en pausa. Sin consulta de resultados.' ;;
+              esac
+              if [[ "$RESTRINGIDA" == true || "${FAB_PAUSA_NUEVA:-}" == true ]]; then
+                echo 'La FAB restringió el acceso. No se publicó el lote.'
+              elif [[ -n "$NUEVOS" ]]; then
+                echo "Marcadores nuevos confirmados en SQLite: $NUEVOS."
+              fi
+            elif [[ "$DESTINO" == central ]]; then
+              echo "Partidos pendientes en CENTRAL: $NUM_CENTRAL."
+              if [[ -f resultados.log ]]; then
+                resultados=$(sed -n 's/^RESULT_COUNT=\([0-9][0-9]*\)$/\1/p' resultados.log | tail -n 1)
+                echo "Resultados nuevos en CENTRAL: ${resultados:-sin confirmar}."
+              fi
+            else
+              echo 'No se pudo completar la comprobación de CENTRAL.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publicar-web:
+    needs: detectar-y-scrapear
+    if: >-
+      !cancelled() && github.repository == 'Fernandogbuzon/fab-cadiz-scraper' &&
+      github.ref == 'refs/heads/main' && needs.detectar-y-scrapear.outputs.paquete != ''
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/publicar-edicion-provincial.yml
+    with:
+      paquete: ${{ needs.detectar-y-scrapear.outputs.paquete }}
+      temporada: ${{ needs.detectar-y-scrapear.outputs.temporada }}
+      arbol_anterior: ${{ needs.detectar-y-scrapear.outputs.arbol_anterior }}
 
   avisar-al-club:
     needs: detectar-y-scrapear
     if: >-
-      !cancelled() && github.ref == 'refs/heads/main' &&
+      !cancelled() && github.ref == 'refs/heads/main' && needs.detectar-y-scrapear.outputs.destino == 'central' &&
       (needs.detectar-y-scrapear.outputs.scraping == 'success' || needs.detectar-y-scrapear.outputs.scraping == 'failure')
     permissions:
       id-token: write

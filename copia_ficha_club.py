@@ -1,5 +1,6 @@
 """Publica en CLUB marcadores pendientes desde un fragmento guardado por el mantenedor."""
 from collections import defaultdict
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ from urllib.parse import unquote, urlsplit
 
 from marcadores_club import api_club, clave_partido, extraer_ficha_club, jornada_compatible
 from scraper_common import es_equipo_del_club, fecha_iso, slugify
+from scripts.copia_publica import archivo_nuevo
 
 MAX_BYTES_COPIA = 40_000
 
@@ -35,7 +37,7 @@ def temporada_partido(fecha, temporada):
         return f"{inicio}-{inicio + 1}"
 
 
-def preparar_lote(html, partidos, config, *, incluir_cierre=False):
+def preparar_lote(html, partidos, config, *, incluir_cierre=False, recibos_web=None):
     if not isinstance(html, str) or not html.strip() or len(html.encode("utf-8")) > MAX_BYTES_COPIA:
         raise CopiaInvalida("Falta el fragmento HTML o supera los 40.000 bytes.")
     ficha = config["club_results_url"]
@@ -95,6 +97,13 @@ def preparar_lote(html, partidos, config, *, incluir_cierre=False):
             resultado.update(marcador_local=fila["marcador_local"], marcador_visitante=fila["marcador_visitante"], fuente=ficha)
             if incluir_cierre:
                 resultado["finalizado_explicito"] = fila["finalizado_explicito"]
+            if recibos_web is not None:
+                # La RPC sólo recibe sus campos deportivos. Para la copia provincial
+                # conservamos además las dos jornadas que acabamos de contrastar.
+                if temporada_partido(fila["fecha"], "auto") != partido["temporada"]:
+                    raise CopiaInvalida("La fecha no pertenece a la temporada del partido.")
+                recibos_web.append(dict(resultado, jornada=partido["jornada"], jornada_fab=fila["jornada"],
+                                        finalizado_explicito=fila["finalizado_explicito"]))
             lote.append(resultado)
     if not lote and not omitidos:
         raise CopiaInvalida("El fragmento no contiene marcadores para comprobar.")
@@ -109,12 +118,29 @@ def main():
     partidos = api_club().get("partidos")
     if not isinstance(partidos, list):
         raise RuntimeError("CLUB no ha devuelto su lista de pendientes.")
-    lote, omitidos = preparar_lote(html, partidos, config)
+    destino_web = os.environ.get("FAB_RECIBOS_PROVINCIA")
+    recibos = [] if destino_web else None
+    lote, omitidos = preparar_lote(html, partidos, config, recibos_web=recibos)
     if lote:
-        # La RPC vuelve a verificar las identidades y confirma todo en una transacción.
-        confirmados = api_club({"resultados": lote}).get("guardados")
-        if type(confirmados) is not int or confirmados != len(lote):
-            raise RuntimeError("CLUB no ha confirmado el lote.")
+        if recibos:
+            destino = Path(destino_web)
+            if destino.exists():
+                raise FileExistsError("Ya existe el archivo de recibos de este turno.")
+            temporadas = {temporada_partido(r["fecha"], "auto") for r in recibos}
+            if len(temporadas) != 1:
+                raise CopiaInvalida("El lote provincial debe corresponder a una única temporada.")
+        with archivo_nuevo(destino) if recibos else nullcontext() as temporal:
+            if recibos:
+                temporal.write_text(json.dumps({"temporada": temporadas.pop(), "recibos": recibos}, ensure_ascii=False),
+                                    encoding="utf-8")
+            # El archivo sólo se publica al salir del bloque si CLUB ha aceptado
+            # el lote entero en su transacción.
+            confirmados = api_club({"resultados": lote}).get("guardados")
+            if type(confirmados) is not int or confirmados != len(lote):
+                raise RuntimeError("CLUB no ha confirmado el lote.")
+        if recibos and (salida := os.environ.get("GITHUB_OUTPUT")):
+            with open(salida, "a", encoding="utf-8") as archivo:
+                archivo.write("recibos_web=true\n")
     print(f"Copia manual de la ficha oficial {config['club_results_url']}: "
           f"{len(lote)} marcadores confirmados en CLUB, {omitidos} sin pendiente coincidente.")
 

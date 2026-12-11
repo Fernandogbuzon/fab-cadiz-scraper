@@ -92,9 +92,21 @@ Los horarios de los workflows usan `timezone: Europe/Madrid`:
 | Ficha de CLUB durante una jornada | Comprobación cada **15 minutos de 08:07 a 01:52**, si hay un partido en su ventana y acceso reciente a la ficha |
 
 La primera consulta espera hasta **hora publicada + `match_duration_hours`**
-(actualmente una hora). El comienzo del partido se deduce de su horario publicado;
-la fuente no proporciona confirmación de inicio real ni de duración efectiva.
-Los partidos sin fecha/hora válidas se recogen en los scrapeos generales.
+(actualmente una hora). El comienzo del partido se deduce de su horario publicado.
+Los partidos sin fecha confirmada se recogen en las pasadas generales.
+
+Si CENTRAL responde HTTP 402, el detector rápido restaura la edición SQLite de
+la temporada activa y cuenta pendientes de todos los clubes gaditanos. Durante
+la pausa compartida se omite el turno. Una vez vencida, el detector espera una
+lectura correcta de la ficha de ADESA posterior a la pausa antes de consultar
+el calendario. Cada turno revisa como máximo dos grupos. Tienen prioridad los
+partidos con horario. Los huecos disponibles permiten revisar citas de ayer sin
+hora, entre las 09:00 y las 21:00, con cuatro horas entre consultas.
+
+La rama `datos-cadiz` recibe únicamente marcadores nuevos de partidos conocidos,
+tras cotejar fecha, jornada, grupo y equipos. Un rechazo de la FAB descarta la
+pasada y registra la siguiente pausa. El resumen de Actions indica el origen
+consultado, los candidatos y los resultados añadidos.
 
 El detector filtra en CENTRAL la temporada, el club, las fechas recientes y los
 horarios con formato de reloj antes de descargar filas. Sólo pide el historial de
@@ -225,10 +237,15 @@ instantánea efímera de CI y no contiene credenciales.
 
 ### Publicar desde una ficha oficial guardada
 
-Si la FAB devuelve HTTP 403 a GitHub Actions y la ficha pública del club se
-puede consultar en el navegador, un mantenedor puede guardar esa página como
-HTML y usarla para confirmar partidos pendientes. Desde la raíz del repositorio,
-indica las fechas en que se jugaron los partidos, en orden día/mes/año.
+Un mantenedor que disponga de la ficha pública del club guardada como HTML
+puede abrir [el preparador local](scripts/preparar-ficha.html) en el navegador,
+seleccionar el archivo, revisar las filas pendientes y copiar el fragmento al
+[formulario de GitHub](https://github.com/Fernandogbuzon/fab-cadiz-scraper/actions/workflows/4-ficha-guardada.yml).
+Selecciona la rama `main` y el destino `club`. El archivo completo se procesa en el
+dispositivo. Sólo se transfieren las filas elegidas y las cabeceras deportivas.
+La edición provincial incorpora los marcadores que confirme CLUB.
+
+Para usar la terminal, indica las fechas en que se jugaron los partidos en orden día/mes/año.
 
 ```sh
 python scripts/preparar_ficha_club.py ficha-publica.html 29/11/2026 02/12/2026 > ficha-recortada.html

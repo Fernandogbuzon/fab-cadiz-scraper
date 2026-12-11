@@ -105,6 +105,27 @@ class RestRowsTests(unittest.TestCase):
                     precheck.rest_rows("matches", {})
                 self.assertNotIn("unexpected-provider-detail", str(raised.exception))
 
+    def test_detector_uses_sqlite_only_on_central_402_and_only_when_enabled(self):
+        quota = precheck.CentralRestringida("Supabase CENTRAL: cuota de transferencia agotada (HTTP 402).")
+        forbidden = HTTPError("https://example.invalid/", 403, "Forbidden", {}, io.BytesIO())
+        with tempfile.TemporaryDirectory() as carpeta:
+            datos = Path(carpeta)
+            (datos / "team_config.json").write_text(json.dumps(CONFIG))
+            salida = datos / "output"
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(salida)}), patch.object(precheck, "SCRIPT_DIR", datos), \
+                    patch.object(precheck, "fetch_context", side_effect=[quota, forbidden, quota, ([], {})]) as fetch:
+                with self.assertRaises(precheck.CentralRestringida):
+                    precheck.main()
+                with self.assertRaises(HTTPError):
+                    precheck.main(respaldo_provincial=True)
+                self.assertFalse(salida.exists())
+                precheck.main(respaldo_provincial=True)
+                self.assertEqual(salida.read_text().splitlines(), ["destino=temporada-provincial-sqlite", "temporada=2026-2027"])
+                salida.unlink()
+                precheck.main(respaldo_provincial=True)
+                self.assertEqual(salida.read_text().splitlines(), ["destino=central", "pendientes=false", "num=0"])
+            self.assertEqual(fetch.call_count, 4)
+
     def test_unexpected_response_fails(self):
         with patch.object(precheck, "urlopen", return_value=Response({"message": "failure"})):
             with self.assertRaisesRegex(RuntimeError, "Respuesta inesperada"):

@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>ADESA 80 · Preparar marcadores de la FAB</title>
+  <style>
+    * { box-sizing: border-box }
+    [hidden] { display: none }
+    body { font: 16px/1.5 system-ui, sans-serif; color: #172f29; margin: 0; background: #f2f6f4 }
+    main { max-width: 760px; margin: 0 auto; padding: 28px 18px 60px }
+    h1 { font-size: clamp(24px, 5vw, 36px); letter-spacing: -.03em; margin: 0 }
+    h2 { font-size: 19px; margin: 0 0 8px }
+    section { padding: 20px; margin-top: 20px; border: 1px solid #d5e0dc; border-radius: 14px; background: white }
+    p { margin: 6px 0 16px }
+    a { color: #00644d; font-weight: 600 }
+    button, input, textarea { font: inherit; max-width: 100% }
+    button, input::file-selector-button { font: inherit; font-weight: 600; cursor: pointer; border: 0; border-radius: 8px; padding: 12px 16px; background: #00644d; color: white; margin-right: 10px }
+    button:disabled { background: #56726b; cursor: default }
+    input[type=checkbox] { width: 20px; height: 20px; accent-color: #00644d; flex: none }
+    label { cursor: pointer; display: flex; padding: 12px 0; border-top: 1px solid #d5e0dc; gap: 12px }
+    small { display: block; font-size: 14px; color: #456059 }
+    textarea { display: block; width: 100%; margin-top: 10px; height: 105px; font: 13px/1.5 monospace; overflow-wrap: anywhere }
+    #mensaje, #estado { font-weight: 600; margin-top: 12px }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Marcadores de ADESA 80</h1>
+  <p>Selecciona la ficha pública de resultados de ADESA guardada como HTML. El archivo se lee solo en tu dispositivo.</p>
+  <section>
+    <h2><label for="archivo" style="border-top:0;padding:0">Ficha oficial de la FAB</label></h2>
+    <input id="archivo" type="file" accept=".htm,.html,text/html">
+    <div id="mensaje" role="status"></div>
+  </section>
+  <section id="seleccion" hidden>
+    <h2>Elige los partidos pendientes</h2>
+    <p>Comprueba los equipos, la fecha y el tanteo final de cada partido.</p>
+    <div id="filas"></div>
+  </section>
+  <section id="entrega" hidden>
+    <h2>Confirmar en GitHub</h2>
+    <p>Copia el fragmento y abre el <a href="https://github.com/Fernandogbuzon/fab-cadiz-scraper/actions/workflows/4-ficha-guardada.yml" target="_blank" rel="noopener noreferrer">formulario de marcadores</a>. Pulsa «Run workflow», elige la rama <b>main</b>, pega el fragmento en <b>ficha_html</b> y selecciona <b>club</b>. Confirma el envío para contrastarlo con el calendario de ADESA.</p>
+    <button id="copiar" type="button" disabled>Copiar selección</button>
+    <div id="estado" role="status"></div>
+    <textarea id="fragmento" aria-label="Fragmento para GitHub" readonly hidden></textarea>
+  </section>
+</main>
+<script>
+"use strict";
+const elemento = id => document.getElementById(id);
+const lista = elemento("filas");
+const mensaje = elemento("mensaje");
+const estado = elemento("estado");
+const salida = elemento("fragmento");
+const boton = elemento("copiar");
+const texto = nodo => nodo?.textContent.trim().replace(/\s+/gu, " ") ?? "";
+const contacto = /@|https?:|www\.|tel:|mailto:|(?:^|\D)(?:\+34[ -]?)?[6789](?:[ .-]?\d){8}(?!\d)/i;
+const esAdesa = valor => /\bADESA[\W_]*80\b/iu.test(valor);
+const provisional = /^(?:(?:partido|encuentro|resultado|marcador) )?(?:cancelad[oa]|aplazad[oa]|suspendid[oa]|en juego|en curso|en directo|en vivo|descanso|provisional|parcial|sin finalizar|no finalizado|pendiente|programad[oa]|pr[oó]xim[oa])\b/iu;
+const escapeHtml = valor => valor.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+let partidos = [];
+let revision = 0;
+
+function fechaIso(fecha) {
+  const partes = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(fecha);
+  if (!partes) return "";
+  const [, dia, mes, anio] = partes;
+  const iso = [anio, mes.padStart(2, "0"), dia.padStart(2, "0")].join("-");
+  const valor = new Date(iso + "T12:00:00Z");
+  return Number.isFinite(valor.getTime()) && valor.toISOString().startsWith(iso) ? iso : "";
+}
+
+function estados(fila) {
+  const etiquetas = [];
+  for (const nodo of [fila, ...fila.querySelectorAll("*")]) {
+    for (const atributo of ["data-estado", "aria-label", "title"]) {
+      if (nodo.hasAttribute(atributo)) etiquetas.push(nodo.getAttribute(atributo));
+    }
+    etiquetas.push(...nodo.classList);
+    if (nodo.matches(".estado,.estado-partido,.estado_partido")) etiquetas.push(texto(nodo));
+  }
+  return etiquetas.map(s => s.trim().toLowerCase().replace(/[\s_-]+/g, " ").replace(/^estado(?: del partido)?(?:\s*:\s*| )/, ""));
+}
+
+function leerFicha(contenido) {
+  // El template es inerte. El DOM de la ficha nunca se monta en la página.
+  const plantilla = document.createElement("template");
+  plantilla.innerHTML = contenido;
+  const doc = plantilla.content;
+  const club = doc.querySelectorAll("article.tarjetas_equipos > header > h5");
+  const calendarios = doc.querySelectorAll("form#aspnetForm #calendarios");
+  if (club.length !== 1 || texto(club[0]) !== "ADESA 80" || calendarios.length !== 1 ||
+      texto(doc.querySelector("title")) !== "Resultados ADESA 80 - Federación Andaluza de Baloncesto - Delegación de Cádiz") {
+    throw new Error("Selecciona la ficha completa de resultados de ADESA 80 de la Delegación de Cádiz.");
+  }
+  const panel = calendarios[0];
+  const ids = [...panel.querySelectorAll("[id]")].map(n => n.id);
+  if (new Set(ids).size !== ids.length) throw new Error("La ficha contiene grupos repetidos.");
+  const encontradas = [];
+  const identidades = new Set();
+  for (const fila of panel.querySelectorAll("table > tbody > tr")) {
+    const celdas = [...fila.children];
+    if (celdas.length !== 6 || !celdas[1].classList.contains("puntos_locales") ||
+        !celdas[2].classList.contains("puntos_visitantes")) continue;
+    const [local, ml, mv, visitante] = celdas.slice(0, 4).map(texto);
+    if ((!esAdesa(local) && !esAdesa(visitante)) || !/^\d{1,3}$/.test(ml) || !/^\d{1,3}$/.test(mv)) continue;
+    const etiquetas = estados(fila);
+    const cierre = etiquetas.some(v => ["finalizado", "partido finalizado", "resultado final"].includes(v));
+    if (etiquetas.some(v => provisional.test(v)) || (!Number(ml) && !Number(mv) && !cierre)) continue;
+    const fecha = celdas[4].querySelector("strong")?.firstChild?.textContent.trim() ?? "";
+    const iso = fechaIso(fecha);
+    if (!iso) continue;
+    const grupo = fila.closest('div[id^="capa_calendario_"]');
+    const comp = grupo?.closest('div[id^="capa_competicion_calendario_"]');
+    if (!/^capa_calendario_\d+$/.test(grupo?.id) || !/^capa_competicion_calendario_\d+$/.test(comp?.id)) continue;
+    const torneo = texto(panel.querySelector("#" + comp.id.replace("capa_", "pestana_") + " > h4"));
+    const categoria = texto(comp.querySelector("#" + grupo.id.replace("capa_", "pestana_") + " > h4"));
+    const jornada = texto(fila.closest("table").previousElementSibling?.querySelector("h5"));
+    if ([torneo, categoria, jornada, local, visitante].some(t => !t || t.length > 200 || contacto.test(t))) continue;
+    const clave = JSON.stringify([comp.id, grupo.id, local, visitante, iso]);
+    if (identidades.has(clave)) throw new Error("Hay dos marcadores para el mismo partido. Revisa la ficha.");
+    identidades.add(clave);
+    encontradas.push({comp: comp.id, grupo: grupo.id, torneo, categoria, jornada, fecha, iso, local, visitante, ml, mv, cierre});
+  }
+  return encontradas.sort((a, b) => b.iso.localeCompare(a.iso));
+}
+
+function fragmento(seleccion) {
+  // Sólo cabeceras deportivas, fecha y tantos. Se descartan atributos, enlaces y formularios originales.
+  const secciones = new Map();
+  for (const p of seleccion) {
+    if (!secciones.has(p.comp)) secciones.set(p.comp, {titulo: p.torneo, grupos: new Map()});
+    const {grupos} = secciones.get(p.comp);
+    if (!grupos.has(p.grupo)) grupos.set(p.grupo, {titulo: p.categoria, contenido: ""});
+    const cierre = p.cierre ? ' data-estado="finalizado"' : "";
+    grupos.get(p.grupo).contenido += '<header><h5>' + escapeHtml(p.jornada) + '</h5></header><table><tbody><tr' + cierre + '>' +
+      '<td>' + escapeHtml(p.local) + '</td><td class="puntos_locales">' + p.ml + '</td><td class="puntos_visitantes">' + p.mv +
+      '</td><td>' + escapeHtml(p.visitante) + '</td><td><strong>' + p.fecha + '</strong></td><td></td></tr></tbody></table>';
+  }
+  function panel(id, titulo, interior) {
+    return '<header id="' + id.replace("capa_", "pestana_") + '"><h4>' + escapeHtml(titulo) + '</h4></header><div id="' + id + '">' + interior + '</div>';
+  }
+  let resultado = '<article class="tarjetas_equipos"><header><h5>ADESA 80</h5></header></article><div id="calendarios">';
+  for (const [id, seccion] of secciones) {
+    let grupos = "";
+    for (const [grupo, datos] of seccion.grupos) grupos += panel(grupo, datos.titulo, datos.contenido);
+    resultado += panel(id, seccion.titulo, grupos);
+  }
+  return resultado + "</div>";
+}
+
+function actualizar() {
+  const seleccion = partidos.filter(p => p.control.checked);
+  salida.hidden = true;
+  salida.value = "";
+  boton.disabled = true;
+  elemento("entrega").hidden = !seleccion.length;
+  if (!seleccion.length) return;
+  const html = fragmento(seleccion);
+  if (seleccion.length > 64 || new TextEncoder().encode(html).length > 40000) {
+    estado.textContent = "Selecciona menos partidos para que el fragmento quepa en GitHub.";
+    return;
+  }
+  salida.value = html;
+  boton.disabled = false;
+  estado.textContent = "Partidos seleccionados · " + seleccion.length;
+}
+
+elemento("archivo").addEventListener("change", async evento => {
+  const actual = ++revision;
+  const archivo = evento.target.files[0];
+  partidos = [];
+  lista.replaceChildren();
+  elemento("seleccion").hidden = true;
+  mensaje.textContent = "";
+  actualizar();
+  if (!archivo) return;
+  try {
+    if (archivo.size > 32 * 1024 * 1024) throw new Error("El archivo supera los 32 MB.");
+    const html = await archivo.text();
+    if (actual !== revision) return;
+    partidos = leerFicha(html);
+    if (!partidos.length) throw new Error("La ficha no contiene marcadores finales de ADESA con fecha válida.");
+    for (const p of partidos) {
+      const etiqueta = document.createElement("label");
+      p.control = document.createElement("input");
+      p.control.type = "checkbox";
+      const linea = document.createElement("span");
+      linea.textContent = p.local + " " + p.ml + " – " + p.mv + " " + p.visitante;
+      const detalle = document.createElement("small");
+      detalle.textContent = [p.fecha, p.torneo, p.categoria, p.jornada].join(" · ");
+      linea.append(detalle);
+      etiqueta.append(p.control, linea);
+      lista.append(etiqueta);
+    }
+    elemento("seleccion").hidden = false;
+    mensaje.textContent = "Marcadores finales encontrados · " + partidos.length;
+  } catch (error) {
+    if (actual === revision) mensaje.textContent = error.message || "No se pudo leer el archivo.";
+  }
+});
+lista.addEventListener("change", actualizar);
+boton.addEventListener("click", async () => {
+  const fragmentoActual = salida.value;
+  if (!fragmentoActual) return;
+  try {
+    await navigator.clipboard.writeText(fragmentoActual);
+    if (salida.value === fragmentoActual) estado.textContent = "Fragmento copiado. Ya puedes pegarlo en GitHub.";
+  } catch {
+    if (salida.value !== fragmentoActual) return;
+    salida.hidden = false;
+    salida.select();
+    estado.textContent = "Copia el texto seleccionado y pégalo en GitHub.";
+  }
+});
+</script>
+</body>
+</html>
