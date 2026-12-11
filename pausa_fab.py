@@ -62,6 +62,10 @@ def registrar_restriccion(retry_after):
         if destino := os.environ.get("GITHUB_ENV"):
             with open(destino, "a", encoding="utf-8") as entorno:
                 entorno.write("FAB_PAUSA_NUEVA=true\n")
+    cabecera = "La FAB incluyó Retry-After." if (retry_after or "").strip() else (
+        "La FAB no indicó Retry-After. La espera predeterminada del scraper es de cuatro horas."
+    )
+    print(f"Consultas aplazadas hasta {hasta.isoformat()}. {cabecera}")
     return hasta
 
 

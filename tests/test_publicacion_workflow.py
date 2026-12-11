@@ -11,6 +11,7 @@ import textwrap
 import unittest
 
 
+from scripts.aplicar_ficha_provincial import preparar_edicion as incorporar_ficha
 from scripts.aplicar_recibos_provinciales import IDENTIDAD, preparar_edicion
 from scripts.publicar_temporada_web import publicar as empaquetar, restaurar
 from scripts.temporada_provincial import AlmacenTemporada
@@ -18,6 +19,7 @@ from scripts.temporada_provincial import AlmacenTemporada
 
 FLUJO = Path(__file__).resolve().parents[1] / '.github/workflows/1-calendario.yml'
 ESCRITOR = FLUJO.with_name('publicar-edicion-provincial.yml')
+RAPIDO = FLUJO.with_name('3-marcadores-club.yml')
 
 
 def git(carpeta, *args):
@@ -25,6 +27,52 @@ def git(carpeta, *args):
 
 
 class PublicacionWorkflow(unittest.TestCase):
+    def test_el_lote_de_ficha_requiere_lectura_correcta_y_no_es_un_recibo_de_club(self):
+        flujo = RAPIDO.read_text()
+        lector, preparador = flujo.split('  preparar-web:\n', 1)
+        preparador, publicador = preparador.split('  publicar-web:\n', 1)
+        subida = lector.split('id: subir_ficha\n', 1)[1]
+        self.assertIn("steps.pausa.outputs.permitido == 'true'", subida)
+        self.assertIn("env.FAB_PAUSA_NUEVA != 'true'", subida)
+        self.assertIn("steps.confirmar.outcome == 'success'", subida)
+        self.assertIn("steps.confirmar.outputs.ficha_provincial == 'true'", subida)
+        self.assertIn("needs.recuperar.outputs.recibos != '' || needs.recuperar.outputs.ficha != ''", preparador)
+        configuracion, descarga = preparador.split('ref: datos-cadiz', 1)
+        self.assertIn('json.load(open("team_config.json"))["season"]', configuracion)
+        self.assertIn('sparse-checkout: temporadas/${{ steps.configuracion.outputs.temporada }}', descarga)
+        self.assertIn('rev-parse "HEAD:temporadas/$TEMPORADA"', descarga)
+        for salida in ('recibos', 'ficha'):
+            self.assertIn('artifact-ids: ${{ needs.recuperar.outputs.' + salida + ' }}', preparador)
+        self.assertIn('aplicar_recibos_provinciales.py --datos datos-publicados --archivo "$RUNNER_TEMP/recibos/', preparador)
+        self.assertIn('aplicar_ficha_provincial.py --datos datos-publicados --archivo "$RUNNER_TEMP/ficha/', preparador)
+        self.assertNotIn('contents: write', lector + preparador)
+        self.assertIn('uses: ./.github/workflows/publicar-edicion-provincial.yml', publicador)
+
+    def test_un_lote_de_ficha_invalido_no_impide_publicar_un_recibo_de_club(self):
+        seleccion = RAPIDO.read_text().split('id: cambios\n', 1)[1].split('      - name:', 1)[0]
+        shell = textwrap.dedent(seleccion.split('run: |\n', 1)[1])
+        with tempfile.TemporaryDirectory() as directorio:
+            tmp = Path(directorio)
+            datos = tmp / 'datos-publicados'
+            temporada = '2024-2025'
+            carpeta = datos / 'temporadas' / temporada
+            carpeta.mkdir(parents=True)
+            archivo = carpeta / 'resultados.json'
+            git(datos, 'init', '--initial-branch=datos-cadiz')
+            git(datos, 'config', 'user.email', 'pruebas@example.invalid')
+            git(datos, 'config', 'user.name', 'Prueba')
+            archivo.write_text('última edición')
+            git(datos, 'add', '.')
+            git(datos, 'commit', '-m', 'Edición anterior')
+            archivo.write_text('recibo de CLUB aceptado')
+            git(datos, 'add', '--', 'temporadas/' + temporada)
+            archivo.write_text('lote rechazado')
+            salida = tmp / 'salida'
+            subprocess.run(['bash', '-eu', '-o', 'pipefail', '-c', shell], cwd=tmp, check=True,
+                           env=dict(os.environ, TEMPORADA=temporada, ESTADO_FICHA='failure', GITHUB_OUTPUT=str(salida)))
+            self.assertEqual(archivo.read_text(), 'recibo de CLUB aceptado')
+            self.assertEqual(salida.read_text().strip(), 'nuevos=true')
+
     def test_publicacion_unicamente_con_captura_provincial_verificada_en_main(self):
         flujo = FLUJO.read_text()
         lectura, publicacion = flujo.split('  publicar-web:\n', 1)
@@ -71,6 +119,7 @@ class PublicacionWorkflow(unittest.TestCase):
                              pabellon='Municipal', es_resultado=True, marcador_local=50, marcador_visitante=60)]
             partidos.append(dict(partidos[0], local='ADESA 80', jornada='Jornada 2', es_resultado=False,
                                  marcador_local=None, marcador_visitante=None))
+            partidos.append(dict(partidos[1], local='CB C', visitante='CB D', jornada='Jornada 3'))
             with AlmacenTemporada(base, temporada) as almacen:
                 almacen.guardar_grupo(partidos, *grupo)
             env = dict(os.environ, RUNNER_TEMP=directorio, TEMPORADA=temporada, ARBOL_ANTERIOR='nuevo')
@@ -106,11 +155,11 @@ class PublicacionWorkflow(unittest.TestCase):
             repeticion = publicar()
             self.assertEqual(repeticion.returncode, 0, repeticion.stderr)
             self.assertEqual(git(origen, 'rev-parse', 'datos-cadiz'), revision)
-            # La siguiente edición añade un resultado conservando el anterior y se puede restaurar.
+            # CLUB y la ficha permiten completar en una misma publicación dos encuentros distintos.
             with closing(sqlite3.connect(tmp / 'restaurada.sqlite')) as db:
                 db.row_factory = sqlite3.Row
-                pendiente = db.execute("SELECT * FROM partidos WHERE es_resultado=0").fetchone()
-            config = {'team_name': 'ADESA 80', 'season': temporada, 'competitions': [],
+                pendiente = db.execute("SELECT * FROM partidos WHERE local='ADESA 80'").fetchone()
+            config = {'team_name': 'ADESA 80', 'season': temporada, 'competitions': [grupo[-1]],
                       'club_results_url': 'https://www.andaluzabaloncesto.org/cadiz/resultados-club-196/adesa-80'}
             recibo = {k: pendiente[k] for k in IDENTIDAD}
             recibo.update(jornada_fab=pendiente['jornada'], marcador_local=68, marcador_visitante=60,
@@ -119,12 +168,20 @@ class PublicacionWorkflow(unittest.TestCase):
             recibos.write_text(json.dumps({'temporada': temporada, 'recibos': [recibo]}))
             self.assertEqual(preparar_edicion(muestra, recibos, config), 1)
             self.assertEqual(preparar_edicion(muestra, recibos, config), 0)
+            ficha = tmp / 'ficha-provincial.json'
+            otro = dict(categoria=grupo[0], grupo=grupo[1], fase=grupo[2], competicion=grupo[3],
+                        url_competicion=grupo[4], fecha=partidos[2]['fecha'], jornada='Jornada 3',
+                        local='CB C', visitante='CB D', marcador_local=52, marcador_visitante=58,
+                        finalizado_explicito=True)
+            ficha.write_text(json.dumps({'version': 1, 'temporada': temporada, 'fuente': config['club_results_url'],
+                                         'partidos': [otro]}))
+            self.assertEqual(incorporar_ficha(muestra, ficha, config), (1, 0, 0))
             recoger_artefacto(FLUJO.with_name('3-marcadores-club.yml'), 'cadiz-web-')
             siguiente = publicar()
             self.assertEqual(siguiente.returncode, 0, siguiente.stderr)
             revision = git(origen, 'rev-parse', 'datos-cadiz')
             git(reconstruido, 'pull', '--ff-only')
-            self.assertEqual(restaurar(reconstruido, tmp / 'restaurada2.sqlite', temporada), 2)
+            self.assertEqual(restaurar(reconstruido, tmp / 'restaurada2.sqlite', temporada), 3)
             # Una captura preparada sobre otra edición no reemplaza el resultado publicado.
             env['ARBOL_ANTERIOR'] = arbol
             colision = publicar()

@@ -17,7 +17,7 @@ from urllib.request import build_opener, HTTPRedirectHandler, Request
 from agenda_club import AgendaClub
 from fab_navegacion import FuenteRestringida, abrir_pagina, comprobar_acceso, comprobar_verificacion, enviar_postback
 from pausa_fab import leer_pausa, registrar_restriccion
-from scraper_common import es_equipo_del_club, extraer_partidos_pagina, fecha_iso, sin_resultado_definitivo, slugify
+from scraper_common import CONTACTO, es_equipo_del_club, extraer_partidos_pagina, fecha_iso, marcador_confirmado, sin_resultado_definitivo, slugify
 from scraper_schedule import MADRID, utc_now
 
 ENDPOINT = "https://adesa80.com/api/jobs/marcadores-fab"
@@ -50,7 +50,7 @@ def comprobar_respuesta(respuesta, url):
         raise RuntimeError(f"No se pudo verificar la página de la FAB (HTTP {estado})")
 
 
-def leer_ficha_club(url, club, *, conservar_nodos=False):
+def leer_ficha_club(url, club, *, conservar_nodos=False, otros_equipos=None):
     forma = urlsplit(url)
     if not (forma.scheme == "https" and forma.netloc == "www.andaluzabaloncesto.org"
             and re.fullmatch(r"/cadiz/resultados-club-\d+/[^/]+", forma.path)
@@ -64,16 +64,21 @@ def leer_ficha_club(url, club, *, conservar_nodos=False):
         with error:
             comprobar_respuesta(error, url)
         raise
-    return extraer_ficha_club(pagina, club, conservar_nodos=conservar_nodos)
+    return extraer_ficha_club(pagina, club, conservar_nodos=conservar_nodos, otros_equipos=otros_equipos, url_ficha=url)
 
 
-def estados_fila(fila):
+def estados_fila(fila, *, incluir_clases=False):
     elementos = fila.xpath('descendant-or-self::*/@data-estado | descendant-or-self::*/@aria-label | '
                            'descendant-or-self::*/@title | descendant-or-self::*[contains(concat(" ",normalize-space(@class)," ")," estado ")]')
+    if incluir_clases:
+        for nodo in fila.xpath('descendant-or-self::*[@class]'):
+            elementos.extend(nodo.classes)
+            if {"estado-partido", "estado_partido"}.intersection(nodo.classes):
+                elementos.append(nodo.text_content())
     return {(e if isinstance(e, str) else e.text_content()).strip().casefold() for e in elementos}
 
 
-def extraer_ficha_club(pagina, club, *, copia_manual=False, conservar_nodos=False):
+def extraer_ficha_club(pagina, club, *, copia_manual=False, conservar_nodos=False, otros_equipos=None, url_ficha=None):
     from lxml import html
     documento = html.fromstring(pagina, parser=html.HTMLParser(no_network=True))
     if not copia_manual:
@@ -89,6 +94,15 @@ def extraer_ficha_club(pagina, club, *, copia_manual=False, conservar_nodos=Fals
         raise ValueError("La ficha de la FAB no identifica al club configurado")
     calendario = documento.get_element_by_id("calendarios")
     grupos = {}
+    paneles_provinciales = {}
+    if otros_equipos is not None and not copia_manual and url_ficha:
+        from scripts.importar_calendarios_guardados import calendarios
+        try:
+            origen, paneles = calendarios(documento, url_ficha)
+            if origen == url_ficha and len(documento.xpath('//*[@id="calendarios"]')) == 1:
+                paneles_provinciales = {panel: (comp, cat, fase, grupo, url) for comp, cat, fase, grupo, url, panel in paneles}
+        except ValueError:
+            print("La ficha no acredita los grupos en el índice de Cádiz para la publicación provincial.")
     for cabecera in calendario.xpath('.//header[starts-with(@id, "pestana_competicion_calendario_")]'):
         id_comp = cabecera.get("id").removeprefix("pestana_competicion_calendario_")
         nombre = slugify(cabecera.xpath("string(h4)"))
@@ -102,6 +116,9 @@ def extraer_ficha_club(pagina, club, *, copia_manual=False, conservar_nodos=Fals
                 raise ValueError(f"Grupo duplicado en la ficha FAB: {etiquetas}")
             grupo = comp.get_element_by_id(cab_grupo.get("id").replace("pestana_", "capa_", 1))
             filas = grupos[contexto] = []
+            otras_filas = None
+            if grupo in paneles_provinciales:
+                otras_filas = otros_equipos[paneles_provinciales[grupo]] = []
             for jornada in grupo.xpath("./header[h5]"):
                 tabla = jornada.getnext()
                 if tabla is None or tabla.tag != "table":
@@ -116,11 +133,13 @@ def extraer_ficha_club(pagina, club, *, copia_manual=False, conservar_nodos=Fals
                     completos = bool(re.fullmatch(r"[0-9]{1,3}", ml) and re.fullmatch(r"[0-9]{1,3}", mv))
                     if copia_manual and not completos and (ml not in ("", "-") or mv not in ("", "-")):
                         raise ValueError("Marcador parcial o ilegible en la copia.")
-                    if not any(es_equipo_del_club(equipo, club) for equipo in (local, visitante)):
+                    del_club = any(es_equipo_del_club(equipo, club) for equipo in (local, visitante))
+                    if not del_club:
                         if copia_manual and completos:
                             raise ValueError("El marcador no es del club.")
-                        continue
-                    estados = estados_fila(fila)
+                        if otras_filas is None:
+                            continue
+                    estados = estados_fila(fila, incluir_clases=not del_club)
                     if completos and sin_resultado_definitivo(estados):
                         if copia_manual:
                             raise ValueError("La copia incluye un marcador con un estado no definitivo.")
@@ -130,6 +149,9 @@ def extraer_ficha_club(pagina, club, *, copia_manual=False, conservar_nodos=Fals
                                    jornada=jornada.xpath("string(h5)").strip(), es_resultado=completos,
                                    marcador_local=int(ml) if completos else None, marcador_visitante=int(mv) if completos else None,
                                    finalizado_explicito=cierre)
+                    if not del_club:
+                        otras_filas.append(partido)
+                        continue
                     if conservar_nodos and completos:
                         partido["fila_html"] = fila
                     filas.append(partido)
@@ -178,6 +200,29 @@ def clave_partido(partido):
     local = " ".join(partido["local"].casefold().split())
     visitante = " ".join(partido["visitante"].casefold().split())
     return fecha_iso(partido["fecha"]), local, visitante
+
+
+def partidos_de_otros_clubes(grupos, urls, temporada):
+    partidos = []
+    inicio, fin = (anio + "-07-01" for anio in temporada.split("-"))
+    for (competicion, categoria, fase, grupo, url), filas in grupos.items():
+        if url not in urls.get(slugify(competicion), []):
+            continue
+        filas = [fila for fila in filas if re.fullmatch(r"[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}", fila["fecha"])]
+        repeticiones = Counter(map(clave_partido, filas))
+        for fila in filas:
+            clave = clave_partido(fila)
+            if not all(clave) or not inicio <= clave[0] < fin or repeticiones[clave] != 1 or not marcador_confirmado(fila):
+                continue
+            textos = (competicion, categoria, fase, grupo, fila["jornada"], fila["local"], fila["visitante"])
+            if any(not t or len(t) > 200 or not t.isprintable() or "<" in t or ">" in t or CONTACTO.search(t) for t in textos):
+                continue
+            partidos.append(dict(competicion=competicion, categoria=categoria, fase=fase, grupo=grupo,
+                                 url_competicion=url, jornada=fila["jornada"],
+                                 fecha=datetime.fromisoformat(clave[0]).strftime("%d/%m/%Y"),
+                                 local=fila["local"], visitante=fila["visitante"], marcador_local=fila["marcador_local"],
+                                 marcador_visitante=fila["marcador_visitante"], finalizado_explicito=fila["finalizado_explicito"]))
+    return partidos
 
 
 def jornada_compatible(candidato, fila):
@@ -243,7 +288,7 @@ def entregar_coincidencias(candidatos, filas, fuente, publicar, errores, *, conf
 
 
 async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=False, agenda=None, carpeta_d1=None,
-                    recibos_web=None):
+                    recibos_web=None, partidos_ficha=None):
     urls = defaultdict(list)
     for url in config["competitions"]:
         forma = urlsplit(url)
@@ -265,8 +310,10 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=
     por_grupo = {}
     confirmados_ficha = [] if carpeta_d1 is not None else None
     if ficha and grupos:
+        otros_equipos = {}
+        opciones = {"otros_equipos": otros_equipos} if partidos_ficha is not None else {}
         try:
-            por_grupo = leer_ficha_club(ficha, config["team_name"], conservar_nodos=carpeta_d1 is not None)
+            por_grupo = leer_ficha_club(ficha, config["team_name"], conservar_nodos=carpeta_d1 is not None, **opciones)
         except FuenteRestringida:
             raise
         except Exception as error:
@@ -276,6 +323,8 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=
         else:
             if agenda is not None:
                 agenda.ficha_disponible(utc_now())
+            if partidos_ficha is not None:
+                partidos_ficha.extend(partidos_de_otros_clubes(otros_equipos, urls, config["season"]))
     guardados = 0
     pendientes = {}
     for contexto, candidatos in grupos.items():
@@ -410,6 +459,8 @@ async def main(comprobar=False):
 
         destino_web = os.environ.get("FAB_RECIBOS_PROVINCIA")
         recibos_web = [] if destino_web else None
+        destino_ficha = os.environ.get("FAB_FICHA_PROVINCIAL")
+        partidos_ficha = [] if destino_ficha else None
         try:
             carpeta_d1 = None
             if os.environ.get("FAB_D1_MARCADORES") == "1":
@@ -418,7 +469,8 @@ async def main(comprobar=False):
                 else:
                     print("La entrega automática a D1 necesita el directorio temporal de Actions.")
             errores = await recuperar(partidos, config, leer, api_club, solo_ficha=ritmo in ("rapido", "reanudar"),
-                                      agenda=None if rapido else agenda, carpeta_d1=carpeta_d1, recibos_web=recibos_web)
+                                      agenda=None if rapido else agenda, carpeta_d1=carpeta_d1, recibos_web=recibos_web,
+                                      partidos_ficha=partidos_ficha)
             for error in errores:
                 if isinstance(error, FuenteRestringida):
                     raise error
@@ -437,6 +489,18 @@ async def main(comprobar=False):
                         salida.write("recibos_web=true\n")
     if errores:
         raise RuntimeError("\n".join(map(str, errores)))
+    if partidos_ficha:
+        lote = {"version": 1, "temporada": config["season"], "fuente": config["club_results_url"], "partidos": partidos_ficha}
+        datos = json.dumps(lote, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(partidos_ficha) > 5000 or len(datos) > 3 * 1024 * 1024:
+            print("La ficha supera el tamaño admitido para los resultados provinciales.")
+            return
+        with Path(destino_ficha).open("xb") as archivo:
+            archivo.write(datos)
+        if github_output := os.environ.get("GITHUB_OUTPUT"):
+            with open(github_output, "a", encoding="utf-8") as salida:
+                salida.write("ficha_provincial=true\n")
+        print(f"{len(partidos_ficha)} marcadores de otros equipos en la ficha consultada.")
 
 
 if __name__ == "__main__":
