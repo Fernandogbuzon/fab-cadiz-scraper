@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from datetime import timedelta
 from pathlib import Path
 from urllib.error import HTTPError
@@ -137,10 +138,23 @@ def load_context(cfg: dict) -> tuple[list[dict], dict]:
     return fetch_context(cfg)
 
 
-def main() -> None:
+def main(*, respaldo_provincial=False) -> None:
     cfg = json.loads((SCRIPT_DIR / "team_config.json").read_text(encoding="utf-8"))
     now = utc_now()
-    matches, retries = fetch_context(cfg, now)
+    output = os.environ.get("GITHUB_OUTPUT")
+    try:
+        matches, retries = fetch_context(cfg, now)
+    except CentralRestringida as error:
+        if not respaldo_provincial:
+            raise
+        temporada = cfg["season"]
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{4}", temporada):
+            raise ValueError("Temporada de la edición provincial inválida.")
+        print(f"{error} Se comprobarán los pendientes de la edición provincial.")
+        if output:
+            with open(output, "a", encoding="utf-8") as handle:
+                handle.write(f"destino=temporada-provincial-sqlite\ntemporada={temporada}\n")
+        return
     due = pending_matches(matches, retries, cfg, now)
     print(f"Hora Madrid: {now.astimezone(MADRID):%d/%m/%Y %H:%M}; candidatos: {len(matches)}; pendientes: {len(due)}")
     for match in due:
@@ -150,9 +164,10 @@ def main() -> None:
         Path(snapshot_path).write_text(json.dumps({
             "created_at": now.isoformat(), "config": cfg, "matches": matches, "retries": retries,
         }, ensure_ascii=False), encoding="utf-8")
-    output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with open(output, "a", encoding="utf-8") as handle:
+            if respaldo_provincial:
+                handle.write("destino=central\n")
             handle.write(f"pendientes={'true' if due else 'false'}\nnum={len(due)}\n")
 
 
@@ -161,6 +176,7 @@ if __name__ == "__main__":
     modo = parser.add_mutually_exclusive_group()
     modo.add_argument("--comprobar-central", action="store_true", help="Comprobar sólo el acceso a CENTRAL.")
     modo.add_argument("--destino-calendario", action="store_true", help="Elegir el almacén de la pasada general.")
+    modo.add_argument("--respaldo-provincial", action="store_true", help="Usar la edición provincial si CENTRAL responde 402.")
     try:
         args = parser.parse_args()
         if args.destino_calendario:
@@ -168,6 +184,6 @@ if __name__ == "__main__":
         elif args.comprobar_central:
             comprobar_central()
         else:
-            main()
+            main(respaldo_provincial=args.respaldo_provincial)
     except CentralRestringida as error:
         raise SystemExit(str(error))

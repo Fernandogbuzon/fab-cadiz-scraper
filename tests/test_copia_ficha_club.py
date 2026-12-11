@@ -8,6 +8,9 @@ import unittest
 from unittest.mock import patch
 
 import copia_ficha_club as copia
+from scripts.aplicar_recibos_provinciales import preparar_edicion
+from scripts.publicar_temporada_web import publicar
+from scripts.temporada_provincial import AlmacenTemporada
 
 
 CONFIG = {"team_name": "ADESA 80", "season": "2026-2027",
@@ -99,6 +102,60 @@ class CopiaManual(unittest.TestCase):
                 for nombre, valor in [("GITHUB_REF", "refs/heads/otra"), ("GITHUB_EVENT_NAME", "pull_request")]:
                     with patch.dict(os.environ, {nombre: valor}), self.assertRaises(copia.CopiaInvalida):
                         copia.leer_entrada()
+
+    def test_recibo_confirmado_aplicable_a_la_edicion_provincial(self):
+        with TemporaryDirectory() as ruta:
+            base = Path(ruta, "temporada.sqlite")
+            datos = Path(ruta, "datos")
+            recibos = Path(ruta, "recibos-club.json")
+            salida = Path(ruta, "output")
+            programado = dict(PARTIDO, hora="10:00", pabellon="", marcador_local=None, marcador_visitante=None,
+                              es_resultado=False)
+            acta = dict(programado, visitante="Otro", marcador_local=45, marcador_visitante=50, es_resultado=True)
+            with AlmacenTemporada(base, CONFIG["season"]) as almacen:
+                almacen.guardar_grupo([programado, acta], PARTIDO["categoria"], PARTIDO["grupo"], PARTIDO["fase"],
+                                      PARTIDO["competicion"], CONFIG["competitions"][0])
+                pendiente = dict(almacen.db.execute("SELECT * FROM partidos WHERE es_resultado=0").fetchone())
+            publicar(datos, base, CONFIG["season"])
+            html = ficha(fila("Rival")).replace("Jornada 5", "Jornada 5 - 29/11/2026")
+            with patch.dict(os.environ, {"FAB_RECIBOS_PROVINCIA": str(recibos), "GITHUB_OUTPUT": str(salida)}):
+                llamadas, _ = self.ejecutar(html, [pendiente])
+            self.assertEqual(salida.read_text(), "recibos_web=true\n")
+            enviado, = llamadas[1].args[0]["resultados"]
+            self.assertEqual(set(enviado), {"id", "group_id", "fecha", "local", "visitante", "fuente",
+                                            "marcador_local", "marcador_visitante"})
+            self.assertEqual(json.loads(recibos.read_text()), {
+                "temporada": CONFIG["season"], "recibos": [dict(enviado, jornada="Jornada 5",
+                    jornada_fab="Jornada 5 - 29/11/2026", finalizado_explicito=False)]})
+            self.assertEqual(preparar_edicion(datos, recibos, CONFIG), 1)
+            self.assertEqual(preparar_edicion(datos, recibos, CONFIG), 0)
+            resultados = json.loads((datos / "temporadas" / CONFIG["season"] / "resultados.json").read_text())
+            partido = next(p for p in resultados["partidos"] if p["id"] == pendiente["id"])
+            self.assertEqual((partido["marcador_local"], partido["marcador_visitante"]), (56, 54))
+
+    def test_recibos_solo_despues_de_confirmacion_del_lote_completo(self):
+        with TemporaryDirectory() as ruta:
+            recibos = Path(ruta, "recibos-club.json")
+            salida = Path(ruta, "output")
+            html = ficha(fila("Rival") + fila("Segundo"))
+            partidos = [PARTIDO, dict(PARTIDO, visitante="Segundo", id="p2")]
+            env = {"FAB_RECIBOS_PROVINCIA": str(recibos), "GITHUB_OUTPUT": str(salida)}
+            with patch.dict(os.environ, env), patch.object(copia, "leer_entrada", return_value=html), \
+                    patch.object(copia.Path, "read_text", return_value=json.dumps(CONFIG)):
+                for respuesta in ({"guardados": 1}, {"guardados": True}, OSError("entrega interrumpida")):
+                    with self.subTest(respuesta=respuesta), \
+                            patch.object(copia, "api_club", side_effect=[{"partidos": partidos}, respuesta]), \
+                            self.assertRaises((RuntimeError, OSError)):
+                        copia.main()
+                    self.assertFalse(any(Path(ruta).iterdir()))
+                with patch.object(copia, "api_club", return_value={"partidos": []}) as api:
+                    copia.main()
+                    api.assert_called_once_with()
+                self.assertFalse(recibos.exists())
+                self.assertFalse(salida.exists())
+            with patch.dict(os.environ, env), self.assertRaises(copia.CopiaInvalida):
+                self.ejecutar(html.replace("29/11/2026", "29/11/2025"), [dict(PARTIDO, fecha="29/11/2025")])
+            self.assertFalse(recibos.exists())
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@ from scripts.temporada_provincial import AlmacenTemporada
 FLUJO = Path(__file__).resolve().parents[1] / '.github/workflows/1-calendario.yml'
 ESCRITOR = FLUJO.with_name('publicar-edicion-provincial.yml')
 RAPIDO = FLUJO.with_name('3-marcadores-club.yml')
+MANUAL = FLUJO.with_name('4-ficha-guardada.yml')
+PREPARADOR = FLUJO.with_name('preparar-edicion-provincial.yml')
 
 
 def git(carpeta, *args):
@@ -29,27 +31,52 @@ def git(carpeta, *args):
 class PublicacionWorkflow(unittest.TestCase):
     def test_el_lote_de_ficha_requiere_lectura_correcta_y_no_es_un_recibo_de_club(self):
         flujo = RAPIDO.read_text()
-        lector, preparador = flujo.split('  preparar-web:\n', 1)
-        preparador, publicador = preparador.split('  publicar-web:\n', 1)
+        lector, resto = flujo.split('  preparar-web:\n', 1)
+        llamada, publicador = resto.split('  publicar-web:\n', 1)
+        preparador = PREPARADOR.read_text()
         subida = lector.split('id: subir_ficha\n', 1)[1]
         self.assertIn("steps.pausa.outputs.permitido == 'true'", subida)
         self.assertIn("env.FAB_PAUSA_NUEVA != 'true'", subida)
         self.assertIn("steps.confirmar.outcome == 'success'", subida)
         self.assertIn("steps.confirmar.outputs.ficha_provincial == 'true'", subida)
-        self.assertIn("needs.recuperar.outputs.recibos != '' || needs.recuperar.outputs.ficha != ''", preparador)
+        self.assertIn("needs.recuperar.outputs.recibos != '' || needs.recuperar.outputs.ficha != ''", llamada)
         configuracion, descarga = preparador.split('ref: datos-cadiz', 1)
         self.assertIn('json.load(open("team_config.json"))["season"]', configuracion)
         self.assertIn('sparse-checkout: temporadas/${{ steps.configuracion.outputs.temporada }}', descarga)
         self.assertIn('rev-parse "HEAD:temporadas/$TEMPORADA"', descarga)
         for salida in ('recibos', 'ficha'):
-            self.assertIn('artifact-ids: ${{ needs.recuperar.outputs.' + salida + ' }}', preparador)
+            self.assertIn(salida + ': ${{ needs.recuperar.outputs.' + salida + ' }}', llamada)
+            self.assertIn('artifact-ids: ${{ inputs.' + salida + ' }}', preparador)
         self.assertIn('aplicar_recibos_provinciales.py --datos datos-publicados --archivo "$RUNNER_TEMP/recibos/', preparador)
         self.assertIn('aplicar_ficha_provincial.py --datos datos-publicados --archivo "$RUNNER_TEMP/ficha/', preparador)
-        self.assertNotIn('contents: write', lector + preparador)
+        self.assertIn('uses: ./.github/workflows/' + PREPARADOR.name, llamada)
+        self.assertNotIn('contents: write', lector + llamada + preparador)
         self.assertIn('uses: ./.github/workflows/publicar-edicion-provincial.yml', publicador)
 
+    def test_la_ficha_guardada_solo_publica_los_recibos_confirmados_por_club(self):
+        lectura, resto = MANUAL.read_text().split('  preparar-web:\n', 1)
+        llamada, publicador = resto.split('  publicar-web:\n', 1)
+        antes, despues = lectura.split('id: club\n', 1)
+        club, otros = despues.split('      - name:', 1)
+        self.assertIn("if: inputs.destino == 'club' || inputs.destino == ''", club)
+        self.assertIn('FAB_RECIBOS_PROVINCIA: ${{ runner.temp }}/recibos-club.json', club)
+        self.assertNotIn('FAB_RECIBOS_PROVINCIA', otros)
+        self.assertIn("if: steps.club.outputs.recibos_web == 'true'", otros)
+        self.assertIn('path: ${{ runner.temp }}/recibos-club.json', otros)
+        self.assertIn('recibos: ${{ steps.subir_recibos.outputs.artifact-id }}', antes)
+        self.assertIn("needs.confirmar.outputs.recibos != ''", llamada)
+        self.assertIn('recibos: ${{ needs.confirmar.outputs.recibos }}', llamada)
+        self.assertNotIn('ficha:', llamada)
+        self.assertNotIn('contents: write', lectura + llamada)
+        self.assertIn('uses: ./.github/workflows/' + PREPARADOR.name, llamada)
+        self.assertIn('uses: ./.github/workflows/' + ESCRITOR.name, publicador)
+        self.assertNotIn('secrets:', llamada + publicador)
+        for salida in ('paquete', 'temporada', 'arbol_anterior'):
+            self.assertIn('value: ${{ jobs.preparar.outputs.' + salida + ' }}', PREPARADOR.read_text())
+            self.assertIn(salida + ': ${{ needs.preparar-web.outputs.' + salida + ' }}', publicador)
+
     def test_un_lote_de_ficha_invalido_no_impide_publicar_un_recibo_de_club(self):
-        seleccion = RAPIDO.read_text().split('id: cambios\n', 1)[1].split('      - name:', 1)[0]
+        seleccion = PREPARADOR.read_text().split('id: cambios\n', 1)[1].split('      - name:', 1)[0]
         shell = textwrap.dedent(seleccion.split('run: |\n', 1)[1])
         with tempfile.TemporaryDirectory() as directorio:
             tmp = Path(directorio)
@@ -176,7 +203,7 @@ class PublicacionWorkflow(unittest.TestCase):
             ficha.write_text(json.dumps({'version': 1, 'temporada': temporada, 'fuente': config['club_results_url'],
                                          'partidos': [otro]}))
             self.assertEqual(incorporar_ficha(muestra, ficha, config), (1, 0, 0))
-            recoger_artefacto(FLUJO.with_name('3-marcadores-club.yml'), 'cadiz-web-')
+            recoger_artefacto(PREPARADOR, 'cadiz-web-')
             siguiente = publicar()
             self.assertEqual(siguiente.returncode, 0, siguiente.stderr)
             revision = git(origen, 'rev-parse', 'datos-cadiz')
