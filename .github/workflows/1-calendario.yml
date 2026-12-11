@@ -32,7 +32,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
-      scraping: ${{ steps.scraping.outcome }}
+      avisar_club: ${{ steps.scraping.outputs.central_intentada == 'true' || (steps.scraping.outputs.con_espejo != 'true' && (steps.scraping.outcome == 'success' || steps.scraping.outcome == 'failure')) }}
+      paquete: ${{ steps.subir_web.outputs.artifact-id }}
+      temporada: ${{ steps.semilla.outputs.temporada }}
+      arbol_anterior: ${{ steps.semilla.outputs.arbol }}
     env:
       TZ: Europe/Madrid
       FAB_PAUSA_ARCHIVO: .fab-pausa.json
@@ -42,6 +45,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Comprobar la pausa de la FAB
         id: pausa
@@ -61,6 +66,32 @@ jobs:
             central) python3 scraper_precheck.py --comprobar-central && echo 'destino=central' >> "$GITHUB_OUTPUT" ;;
             *) echo 'Destino de calendario desconocido.' >&2; exit 1 ;;
           esac
+
+      - name: Seleccionar la pasada de la FAB
+        id: ruta
+        if: steps.pausa.outputs.permitido == 'true'
+        env:
+          SELECCION: ${{ steps.central.outputs.destino }}
+        run: |
+          modo=${SELECCION:-$DESTINO_CALENDARIO}
+          if [[ "$DESTINO_CALENDARIO" == automatico && "$modo" == central ]]; then modo=espejo; fi
+          echo "modo=$modo" >> "$GITHUB_OUTPUT"
+          if [[ "$modo" != central ]]; then
+            temporada=$(python3 -c 'import json; print(json.load(open("team_config.json"))["season"])')
+            [[ "$temporada" =~ ^[0-9]{4}-[0-9]{4}$ ]]
+            echo "temporada=$temporada" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Obtener la última edición provincial publicada
+        id: edicion
+        if: steps.ruta.outputs.modo == 'espejo' || steps.ruta.outputs.modo == 'temporada-provincial-sqlite'
+        continue-on-error: ${{ steps.ruta.outputs.modo == 'espejo' }}
+        uses: actions/checkout@v4
+        with:
+          ref: datos-cadiz
+          path: datos-publicados
+          persist-credentials: false
+          sparse-checkout: temporadas/${{ steps.ruta.outputs.temporada }}
 
       - name: Setup Python
         if: steps.pausa.outputs.permitido == 'true'
@@ -82,21 +113,46 @@ jobs:
           pip install -r requirements.txt
           playwright install --with-deps chromium
 
+      - name: Restaurar los partidos provinciales con sus identificadores públicos
+        id: semilla
+        if: steps.edicion.outcome == 'success'
+        continue-on-error: ${{ steps.ruta.outputs.modo == 'espejo' }}
+        env:
+          TEMPORADA: ${{ steps.ruta.outputs.temporada }}
+        run: |
+          temporada=$TEMPORADA
+          carpeta="temporadas/$temporada"
+          arbol=nuevo
+          if git -C datos-publicados cat-file -e "HEAD:$carpeta"; then
+            arbol=$(git -C datos-publicados rev-parse "HEAD:$carpeta")
+            python scripts/publicar_temporada_web.py restaurar --datos datos-publicados --temporada "$temporada" --base "$RUNNER_TEMP/temporada.sqlite"
+            sha256sum "$RUNNER_TEMP/temporada.sqlite" > "$RUNNER_TEMP/base-anterior.sha256"
+          fi
+          echo "temporada=$temporada" >> "$GITHUB_OUTPUT"
+          echo "arbol=$arbol" >> "$GITHUB_OUTPUT"
+
       - name: Ejecutar scraper completo
         id: scraping
-        if: steps.central.outputs.destino == 'central'
+        if: steps.ruta.outputs.modo == 'central' || steps.ruta.outputs.modo == 'espejo'
         env:
+          SEMILLA: ${{ steps.semilla.outcome }}
+          MODO: ${{ steps.ruta.outputs.modo }}
           CENTRAL_SUPABASE_URL: ${{ secrets.CENTRAL_SUPABASE_URL }}
           CENTRAL_SUPABASE_SERVICE_KEY: ${{ secrets.CENTRAL_SUPABASE_SERVICE_KEY }}
         run: |
+          args=()
+          if [[ "$MODO" == espejo && "$SEMILLA" == success ]]; then
+            args=(--temporada-sqlite "$RUNNER_TEMP/temporada.sqlite" --espejo-central)
+            echo 'con_espejo=true' >> "$GITHUB_OUTPUT"
+          elif [[ "$MODO" == espejo ]]; then
+            echo '::warning::Se actualizará CENTRAL. La edición provincial anterior no está disponible.'
+          fi
           xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" \
-            python scraper_competicion.py
+            python scraper_competicion.py "${args[@]}"
 
       - name: Leer la temporada provincial y guardar los resultados en SQLite
         id: provincial
-        if: >-
-          steps.pausa.outputs.permitido == 'true' &&
-          (env.DESTINO_CALENDARIO == 'temporada-provincial-sqlite' || steps.central.outputs.destino == 'temporada-provincial-sqlite')
+        if: steps.ruta.outputs.modo == 'temporada-provincial-sqlite' && steps.semilla.outcome == 'success'
         run: |
           xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" \
             python scraper_competicion.py --temporada-sqlite "$RUNNER_TEMP/temporada.sqlite"
@@ -110,8 +166,14 @@ jobs:
       - name: Contar los partidos provinciales guardados y exportar los marcadores
         id: exportar
         if: >-
-          !cancelled() && (steps.provincial.outcome == 'success' || steps.provincial.outcome == 'failure')
+          !cancelled() && (steps.scraping.outputs.con_espejo == 'true' || steps.provincial.outcome == 'success' || steps.provincial.outcome == 'failure')
+        env:
+          COMPLETA: ${{ steps.provincial.outputs.provincial_completa == 'true' || steps.scraping.outputs.provincial_completa == 'true' }}
         run: |
+          if [[ -f "$RUNNER_TEMP/base-anterior.sha256" ]] && sha256sum --status -c "$RUNNER_TEMP/base-anterior.sha256"; then
+            echo 'La captura provincial conserva su contenido anterior.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           cd "$RUNNER_TEMP"
           if [[ -s temporada.sqlite ]]; then
             filas=$(python -c 'import sqlite3; print(sqlite3.connect("file:temporada.sqlite?mode=ro", uri=True).execute("SELECT COUNT(*) FROM partidos").fetchone()[0])')
@@ -119,6 +181,7 @@ jobs:
             if [[ "$filas" != 0 ]]; then
               python "$GITHUB_WORKSPACE/scripts/exportar_resultados_temporada.py" temporada.sqlite resultados.csv
               echo 'con_partidos=true' >> "$GITHUB_OUTPUT"
+              if [[ "$COMPLETA" == true ]]; then echo 'estado=success' >> "$GITHUB_OUTPUT"; else echo 'estado=failure' >> "$GITHUB_OUTPUT"; fi
             fi
           fi
 
@@ -126,19 +189,56 @@ jobs:
         if: ${{ !cancelled() && steps.exportar.outputs.con_partidos == 'true' }}
         uses: actions/upload-artifact@v4
         with:
-          name: cadiz-temporada-${{ steps.provincial.outcome }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: cadiz-temporada-${{ steps.exportar.outputs.estado }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/temporada.sqlite
             ${{ runner.temp }}/resultados.csv
           if-no-files-found: error
           retention-days: 30
 
+      - name: Preparar la edición provincial o los marcadores verificados de una pasada parcial
+        id: preparar_web
+        if: >-
+          !cancelled() && github.ref == 'refs/heads/main' && env.FAB_PAUSA_NUEVA != 'true' &&
+          steps.pausa.outputs.permitido == 'true' && steps.exportar.outputs.con_partidos == 'true' &&
+          (steps.exportar.outputs.estado == 'success' || (steps.semilla.outputs.arbol != 'nuevo' &&
+          (steps.provincial.outputs.provincial_recorrida == 'true' || steps.scraping.outputs.provincial_recorrida == 'true')))
+        env:
+          TEMPORADA: ${{ steps.semilla.outputs.temporada }}
+          ESTADO: ${{ steps.exportar.outputs.estado }}
+        run: |
+          if [[ "$ESTADO" == success ]]; then
+            modalidad=publicar
+          else
+            modalidad=publicar-confirmados
+            echo 'Cobertura provincial parcial. Se cotejan sólo los marcadores definitivos de partidos ya publicados.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          python scripts/publicar_temporada_web.py "$modalidad" --datos datos-publicados --temporada "$TEMPORADA" --base "$RUNNER_TEMP/temporada.sqlite"
+          cambios=$(git -C datos-publicados status --porcelain -- "temporadas/$TEMPORADA")
+          if [[ -n "$cambios" ]]; then
+            echo 'cambios=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Transferir al publicador los archivos provinciales verificados
+        id: subir_web
+        if: ${{ !cancelled() && steps.preparar_web.outputs.cambios == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cadiz-web-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            datos-publicados/temporadas/${{ steps.semilla.outputs.temporada }}/temporada.sqlite.gz
+            datos-publicados/temporadas/${{ steps.semilla.outputs.temporada }}/resultados.json
+            datos-publicados/temporadas/${{ steps.semilla.outputs.temporada }}/huellas.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
       - name: Resumen
         if: always()
         env:
           HABILITADO: ${{ steps.pausa.outputs.permitido }}
           CENTRAL: ${{ steps.scraping.outcome }}
-          PROVINCIAL: ${{ steps.provincial.outcome }}
+          PROVINCIAL: ${{ steps.scraping.outputs.con_espejo == 'true' && (steps.scraping.outputs.provincial_completa == 'true' && 'success' || 'failure') || steps.provincial.outcome }}
         run: |
           echo "### Calendario general" >> "$GITHUB_STEP_SUMMARY"
           echo "**Hora España:** $(date '+%d/%m/%Y %H:%M')" >> "$GITHUB_STEP_SUMMARY"
@@ -150,11 +250,25 @@ jobs:
           fi
           echo "Ejecuciones diarias a las 12:17 y 23:47 (Europe/Madrid)." >> "$GITHUB_STEP_SUMMARY"
 
+  publicar-web:
+    needs: actualizar-calendario
+    if: >-
+      !cancelled() && github.repository == 'Fernandogbuzon/fab-cadiz-scraper' &&
+      github.ref == 'refs/heads/main' && needs.actualizar-calendario.outputs.paquete != ''
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/publicar-edicion-provincial.yml
+    with:
+      paquete: ${{ needs.actualizar-calendario.outputs.paquete }}
+      temporada: ${{ needs.actualizar-calendario.outputs.temporada }}
+      arbol_anterior: ${{ needs.actualizar-calendario.outputs.arbol_anterior }}
+
   avisar-al-club:
     needs: actualizar-calendario
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' &&
-      (needs.actualizar-calendario.outputs.scraping == 'success' || needs.actualizar-calendario.outputs.scraping == 'failure')
+      needs.actualizar-calendario.outputs.avisar_club == 'true'
     permissions:
       id-token: write
     uses: ./.github/workflows/avisar-cambios-fab.yml

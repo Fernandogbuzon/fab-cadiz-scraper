@@ -958,10 +958,71 @@ def registrar_aliases_club(nombres: set[str], registrados: set[str]):
     registrados.update(nuevos)
 
 
+def guardar_grupo_central(partidos, nombres, registrados, cat, grupo, fase, comp, carpeta, url):
+    registrar_aliases_club(nombres, registrados)
+    logger.info(f"      👥 {len(agrupar_por_equipo(partidos))} equipos")
+    clasificacion = calcular_clasificacion(partidos, cat, fase, grupo, comp)
+    return guardar_supabase(partidos, clasificacion, cat, grupo, fase, comp, carpeta, url)
+
+
+def indicar_salida(nombre):
+    if salida := os.environ.get("GITHUB_OUTPUT"):
+        with open(salida, "a", encoding="utf-8") as archivo:
+            archivo.write(f"{nombre}=true\n")
+
+
+class EspejoCentral:
+    """Cuenta sólo el trabajo de CENTRAL durante una lectura provincial compartida."""
+    def __init__(self):
+        self.errores = []
+        self.competiciones = 0
+        self.partidos = 0
+        self.escritos = 0
+        self.sin_cambios = 0
+        self.intentado = False
+        self.restringido = False
+        self.competiciones_fallidas = set()
+
+    def comenzar(self):
+        try:
+            return _run_comenzar(run_type="full")
+        except CentralRestringida as error:
+            self.restringido = True
+            self.errores.append({"destino": "central", "error": str(error)})
+            logger.warning(error)
+            return None
+
+    def guardar(self, partidos, solo_club, registrados, cat, grupo, fase, comp, carpeta, url):
+        if self.restringido or url in self.competiciones_fallidas:
+            return
+        nombres = nombres_club_del_grupo(partidos, solo_temporada=solo_club)
+        if solo_club and not nombres:
+            return
+        if not self.intentado:
+            indicar_salida("central_intentada")
+            self.intentado = True
+        try:
+            cambio = guardar_grupo_central(partidos, nombres, registrados, cat, grupo, fase, comp, carpeta, url)
+        except Exception as error:
+            # Un fallo de CENTRAL no invalida los restantes grupos de la captura provincial.
+            self.errores.append({"destino": "central", "url": url, "grupo": grupo, "error": str(error)})
+            logger.error(f"      CENTRAL: {error}")
+            if isinstance(error, CentralRestringida) or "exceed_egress_quota" in str(error):
+                self.restringido = True
+            elif not isinstance(error, CalendarioIncompleto):
+                self.competiciones_fallidas.add(url)
+            return
+        self.partidos += len(partidos)
+        if cambio:
+            self.escritos += 1
+        else:
+            self.sin_cambios += 1
+
+
 def comprobar_ruta_provincial(actual: str, esperada: str):
     a, e = urlsplit(actual), urlsplit(esperada)
     if (a.scheme, a.netloc, unquote(a.path).rstrip("/")) != (e.scheme, e.netloc, unquote(e.path).rstrip("/")):
-        raise CalendarioIncompleto("La FAB no devolvió la página de la competición solicitada.")
+        raise RuntimeError("La FAB no devolvió la página de la competición solicitada.")
 
 
 def partidos_de_temporada(partidos: list[dict], temporada: str) -> tuple[list[dict], list[str]]:
@@ -997,7 +1058,7 @@ def partidos_de_temporada(partidos: list[dict], temporada: str) -> tuple[list[di
 
 async def scrape_una_competicion(
     page, url: str, filtro_cat: Optional[str] = None, solo_grupos_club: bool = False,
-    errores_grupo: Optional[list] = None, *, almacen=None,
+    errores_grupo: Optional[list] = None, *, almacen=None, espejo=None, grupos_verificados=None,
 ) -> tuple[int, str, int, int]:
     """Scrapea una competición completa.
     Devuelve (total_partidos, comp_carpeta, grupos_escritos, grupos_saltados)."""
@@ -1037,10 +1098,10 @@ async def scrape_una_competicion(
         logger.info(f"   - {c['text']}")
 
     if not categorias:
-        if solo_grupos_club:
+        if solo_grupos_club and almacen is None:
             logger.info("Competición descubierta pendiente de categorías publicadas.")
             return 0, comp_carpeta, 0, 0
-        raise RuntimeError(f"La competición no tiene categorías disponibles: {url}")
+        raise CalendarioIncompleto(f"La competición no tiene categorías disponibles: {url}")
 
     total_partidos = 0
     grupos_scrapeados = 0
@@ -1138,6 +1199,7 @@ async def scrape_una_competicion(
                         logger.info("      Sin partidos publicados")
                         continue
                     if almacen is not None:
+                        partidos_completos = partidos
                         partidos, incidencias = partidos_de_temporada(partidos, SEASON)
                         if partidos:
                             try:
@@ -1156,15 +1218,19 @@ async def scrape_una_competicion(
                             grupos_fuera_temporada += 1
                             logger.info("      Grupo de otra temporada.")
                             continue
+                        if grupos_verificados is not None and not incidencias:
+                            grupos_verificados.add((url, cat_nombre, fase_nombre, grupo_nombre))
+                        # CENTRAL reconcilia el grupo entero, incluidas bajas y clasificaciones.
+                        # Una selección parcial de jornadas nunca se entrega a ese escritor.
+                        if espejo is not None and not incidencias:
+                            espejo.guardar(partidos_completos, solo_grupos_club, aliases_registrados,
+                                           cat_nombre, grupo_nombre, fase_nombre, comp_nombre, comp_carpeta, url)
                     else:
                         nombres_club = nombres_club_del_grupo(partidos, solo_temporada=solo_grupos_club)
                         if solo_grupos_club and not nombres_club:
                             continue
-                        registrar_aliases_club(nombres_club, aliases_registrados)
-                        logger.info(f"      👥 {len(agrupar_por_equipo(partidos))} equipos")
-                        clasif = calcular_clasificacion(partidos, cat_nombre, fase_nombre, grupo_nombre, comp_nombre)
-                        hubo_cambios = guardar_supabase(
-                            partidos, clasif, cat_nombre, grupo_nombre, fase_nombre,
+                        hubo_cambios = guardar_grupo_central(
+                            partidos, nombres_club, aliases_registrados, cat_nombre, grupo_nombre, fase_nombre,
                             comp_nombre, comp_carpeta, url
                         )
                 except CalendarioIncompleto as error:
@@ -1186,7 +1252,7 @@ async def scrape_una_competicion(
             await pausa(0.9)
         await pausa(1.8)
 
-    if not solo_grupos_club and not filtro_cat and not total_partidos and not grupos_incompletos and not grupos_fuera_temporada:
+    if (almacen is not None or not solo_grupos_club) and not filtro_cat and not total_partidos and not grupos_incompletos and not grupos_fuera_temporada:
         raise RuntimeError(f"La FAB no devolvió partidos para la competición configurada {comp_nombre}.")
     logger.info(f"\n  {comp_nombre}: {total_partidos} partidos "
                 f"({grupos_scrapeados} grupos escritos, {grupos_saltados} sin cambios, {grupos_incompletos} incompletos)")
@@ -1200,10 +1266,14 @@ async def scrape_todas(
     filtro_cat: Optional[str] = None,
     headless: bool = False,
     parallel: bool = False,
-    *, almacen=None,
+    *, almacen=None, espejo_central=False,
 ):
     # Obtener URLs: desde DB si está configurado, sino desde config local
-    urls_base = obtener_urls_desde_db() if almacen is None and COMPETITIONS_FROM_DB else COMPETICIONES
+    if espejo_central and almacen is None:
+        raise ValueError("El espejo de CENTRAL requiere una captura provincial.")
+    espejo = EspejoCentral() if espejo_central else None
+    usa_central = almacen is None or espejo_central
+    urls_base = obtener_urls_desde_db() if usa_central and COMPETITIONS_FROM_DB else COMPETICIONES
 
     logger.info("=" * 60)
     if almacen is None:
@@ -1213,7 +1283,9 @@ async def scrape_todas(
         logger.info(f"Temporada provincial {SEASON} – todos los clubes del índice federativo.")
     logger.info("=" * 60)
 
-    run_id = _run_comenzar(run_type="full") if almacen is None else None
+    run_id = espejo.comenzar() if espejo_central else None
+    if almacen is None:
+        run_id = _run_comenzar(run_type="full")
     pw = browser = None
 
     gran_total_partidos = 0
@@ -1222,14 +1294,21 @@ async def scrape_todas(
     resultados = []
     run_errors: list = []
     run_status = "completed"
+    grupos_verificados = set()
+    recorrido_fiable = True
+    provincial_completa = False
+    fallo_navegador = asyncio.Event()
 
     try:
         pw, browser, context, page = await crear_browser(headless=headless)
+        if almacen is not None:
+            page.on("crash", lambda _: fallo_navegador.set())
         slugs_configurados = {_comp_id_y_slug(url)[1] for url in urls_base}
         urls_base = await resolver_urls_actuales(page, urls_base, provincial=almacen is not None)
         if almacen is not None:
             ausentes = slugs_configurados - {_comp_id_y_slug(url)[1] for url in urls_base}
             if ausentes:
+                recorrido_fiable = False
                 mensaje = "Competiciones configuradas ausentes del índice: " + ", ".join(sorted(ausentes))
                 logger.warning(mensaje)
                 run_errors.append({"error": mensaje})
@@ -1250,11 +1329,16 @@ async def scrape_todas(
             logger.info(f"🏆 [{comp_idx + 1}/{len(urls_filtradas)}] {url}")
             logger.info(f"{'═' * 60}")
 
+            descubierta = _comp_id_y_slug(url)[1] not in slugs_configurados
+            espejo_competicion = espejo
+            if descubierta and (COMPETITIONS_FROM_DB or not _CFG.get("discover_club_competitions")):
+                espejo_competicion = None
             try:
                 incidencias_antes = len(run_errors)
                 tp, comp_carpeta, gs, gsk = await scrape_una_competicion(
-                    page, url, filtro_cat, solo_grupos_club=almacen is None and _comp_id_y_slug(url)[1] not in slugs_configurados,
-                    errores_grupo=run_errors, almacen=almacen,
+                    page, url, filtro_cat, solo_grupos_club=descubierta and (almacen is None or espejo_competicion is not None),
+                    errores_grupo=run_errors, almacen=almacen, espejo=espejo_competicion,
+                    grupos_verificados=grupos_verificados,
                 )
                 gran_total_partidos += tp
                 total_groups_scraped += gs
@@ -1264,6 +1348,8 @@ async def scrape_todas(
             except FuenteRestringida:
                 raise
             except Exception as e:
+                if not isinstance(e, CalendarioIncompleto):
+                    recorrido_fiable = False
                 logger.error(f"❌ Error en competición: {e}", exc_info=True)
                 run_errors.append({"url": url, "error": str(e)})
                 resultados.append((url, 0, f"❌ {e}", "", 0, 0, str(e)))
@@ -1273,6 +1359,8 @@ async def scrape_todas(
                 except Exception:
                     pass
 
+            if espejo_competicion is not None:
+                espejo.competiciones += 1
             if comp_idx < len(urls_filtradas) - 1:
                 await pausa(3.0)
 
@@ -1292,7 +1380,11 @@ async def scrape_todas(
         # cualquier fallo parcial tanto en scraper_runs como en el workflow.
         if almacen is not None and not gran_total_partidos:
             run_errors.append({"error": f"No se verificó ningún partido de {SEASON} en la pasada provincial."})
-        if run_errors:
+        if almacen is not None and (fallo_navegador.is_set() or page.is_closed() or not browser.is_connected()):
+            recorrido_fiable = False
+            run_errors.append({"error": "La navegación provincial se interrumpió."})
+        provincial_completa = almacen is not None and not run_errors
+        if run_errors or (espejo and espejo.errores):
             run_status = "failed"
 
     except Exception as e:
@@ -1303,12 +1395,14 @@ async def scrape_todas(
         run_status = "failed"
         raise
     finally:
+        if espejo:
+            run_errors.extend(espejo.errores)
         _run_finalizar(
             run_id, run_status,
-            comps=len(resultados),
-            groups_scraped=total_groups_scraped,
-            groups_skipped=total_groups_skipped,
-            matches_upserted=gran_total_partidos,
+            comps=espejo.competiciones if espejo else len(resultados),
+            groups_scraped=espejo.escritos if espejo else total_groups_scraped,
+            groups_skipped=espejo.sin_cambios if espejo else total_groups_skipped,
+            matches_upserted=espejo.partidos if espejo else gran_total_partidos,
             errors=run_errors,
         )
         try:
@@ -1318,6 +1412,10 @@ async def scrape_todas(
             if pw is not None:
                 await pw.stop()
 
+    if almacen is not None and recorrido_fiable and grupos_verificados:
+        indicar_salida("provincial_recorrida")
+    if provincial_completa:
+        indicar_salida("provincial_completa")
     if run_errors:
         logger.error(f"❌ {len(run_errors)} incidencia(s); revisa el registro de ejecución.")
     return bool(run_errors)
@@ -1374,10 +1472,14 @@ def main():
                         help="Recorrer el índice provincial de la temporada y guardar los partidos de todos los clubes en SQLite")
     parser.add_argument("--semilla-sqlite", type=Path, metavar="COPIA",
                         help="Inicializar un archivo provincial con los partidos archivados de CENTRAL")
+    parser.add_argument("--espejo-central", action="store_true",
+                        help="Guardar además en CENTRAL sus grupos habituales desde la misma lectura provincial")
     args = parser.parse_args()
 
     if args.semilla_sqlite and not args.temporada_sqlite:
         parser.error("--semilla-sqlite requiere --temporada-sqlite")
+    if args.espejo_central and not args.temporada_sqlite:
+        parser.error("--espejo-central requiere --temporada-sqlite")
     if args.temporada_sqlite:
         if args.from_db or args.watch or args.competicion or args.categoria:
             parser.error("--temporada-sqlite necesita una pasada completa desde el índice provincial, sin filtros, --from-db ni --watch")
@@ -1389,11 +1491,12 @@ def main():
                 sys.exit(f"Consulta provincial aplazada hasta {hasta.isoformat()}.")
             from scripts.temporada_provincial import AlmacenTemporada
             with AlmacenTemporada(args.temporada_sqlite, SEASON, semilla=args.semilla_sqlite) as almacen:
-                incompleta = asyncio.run(scrape_todas(args.competicion, args.categoria, args.headless, almacen=almacen))
+                incompleta = asyncio.run(scrape_todas(args.competicion, args.categoria, args.headless,
+                                                      almacen=almacen, espejo_central=args.espejo_central))
         except (FuenteRestringida, OSError, ValueError) as error:
             sys.exit(f"Temporada provincial sin completar: {error}")
         if incompleta:
-            sys.exit("Temporada provincial incompleta. Revisa las incidencias de la ejecución.")
+            sys.exit("La pasada de calendario terminó con incidencias. Revisa el resumen de cada destino.")
         return
 
     # --from-db sobreescribe competitions_from_db del config para esta ejecución

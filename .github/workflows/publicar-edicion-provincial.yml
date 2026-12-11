@@ -1,0 +1,65 @@
+name: Publicar edición provincial
+on:
+  workflow_call:
+    inputs:
+      paquete:
+        description: ID del artefacto de la pasada validada del mismo workflow
+        type: string
+        required: true
+      temporada:
+        type: string
+        required: true
+      arbol_anterior:
+        description: Identificador Git del directorio de temporada usado al preparar la edición
+        type: string
+        required: true
+
+jobs:
+  publicar:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Fernandogbuzon/fab-cadiz-scraper'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Obtener la rama de datos
+        uses: actions/checkout@v4
+        with:
+          ref: datos-cadiz
+          persist-credentials: false
+          sparse-checkout: temporadas/${{ inputs.temporada }}
+
+      - name: Descargar el paquete de esta ejecución
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ inputs.paquete }}
+          path: ${{ runner.temp }}/paquete
+          merge-multiple: true
+
+      - name: Publicar la edición completa en datos-cadiz
+        env:
+          TEMPORADA: ${{ inputs.temporada }}
+          ARBOL_ANTERIOR: ${{ inputs.arbol_anterior }}
+          GH_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          [[ "$TEMPORADA" =~ ^[0-9]{4}-[0-9]{4}$ ]]
+          carpeta="temporadas/$TEMPORADA"
+          arbol=nuevo
+          if git cat-file -e "HEAD:$carpeta"; then arbol=$(git rev-parse "HEAD:$carpeta"); fi
+          if [[ "$arbol" != "$ARBOL_ANTERIOR" ]]; then
+            echo 'La edición provincial cambió durante la captura. Se conserva la edición publicada.' >&2
+            exit 1
+          fi
+          [[ ! -L temporadas && ! -L "$carpeta" ]]
+          mkdir -p "$carpeta"
+          for archivo in resultados.json temporada.sqlite.gz huellas.json; do
+            origen="$RUNNER_TEMP/paquete/$archivo"
+            [[ -f "$origen" && -s "$origen" && ! -L "$origen" && ! -L "$carpeta/$archivo" ]]
+            install -m 0644 "$origen" "$carpeta/$archivo"
+          done
+          git add -- "$carpeta/resultados.json" "$carpeta/temporada.sqlite.gz" "$carpeta/huellas.json"
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Actualiza los resultados de Cádiz $TEMPORADA"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:refs/heads/datos-cadiz

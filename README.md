@@ -12,16 +12,24 @@ competiciones, categorías, fases y grupos publicados para la temporada de
 con los demás lectores. Un rechazo de la FAB detiene la pasada. Los grupos ya
 guardados se pueden consultar aunque la pasada termine con incidencias.
 
-En el workflow **1. Calendario**, el destino predeterminado `automatico`
-comprueba CENTRAL y usa SQLite si Supabase devuelve HTTP 402. También puedes
-elegir `central` o `temporada-provincial-sqlite`. Ambos destinos comparten la
-pausa de la FAB. La variable de repositorio `FAB_CALENDARIO_DESTINO` elige
-el destino de las dos pasadas programadas existentes. Cuando se guarda en
-SQLite, el workflow adjunta la base durante 30 días. El nombre del artefacto
-indica si la pasada terminó correctamente o falló; el resumen de cada turno
-identifica las consultas omitidas por una pausa.
-Cada ejecución de Actions genera su propia captura. Para conservar y actualizar
-una misma base durante la temporada, guarda el SQLite y vuelve a usar su ruta.
+El workflow **1. Calendario** reutiliza la edición guardada de la temporada. En modo
+`automatico`, una misma lectura genera la captura provincial y permite actualizar
+los grupos habituales de CENTRAL cuando Supabase está disponible. Con HTTP 402
+continúa en SQLite. El destino explícito `central` mantiene la escritura habitual;
+`temporada-provincial-sqlite` usa sólo la edición provincial. La variable de
+repositorio `FAB_CALENDARIO_DESTINO` elige el destino de las dos pasadas programadas.
+
+La rama `datos-cadiz` conserva cada temporada en `temporadas/AAAA-AAAA`. Los
+encuentros, los resultados y las huellas de verificación se publican juntos.
+Una pasada completa puede incorporar partidos. Si algunos grupos quedan pendientes
+de revisión, una lectura que haya terminado puede aportar los marcadores de encuentros
+ya publicados cuya identidad se haya comprobado. Una denegación de acceso interrumpe
+la publicación del calendario. El recuperador de ADESA aprovecha las confirmaciones
+de CLUB para adelantar esos marcadores. Las publicaciones comprueban la edición
+anterior y conservan cualquier acta que ya tuviera tanteo.
+
+La web muestra la edición provincial en [Resultados de Cádiz](https://adesa80.com/resultados/cadiz).
+La fecha más reciente de partido y la de publicación de la copia se muestran por separado.
 
 Con Python 3.12 y Chromium de Playwright, se puede inicializar la temporada
 con una copia pública de CENTRAL y cotejar calendarios HTML oficiales ya guardados.
