@@ -110,7 +110,14 @@ class PostbackEnNavegador(unittest.IsolatedAsyncioTestCase):
         from playwright.async_api import async_playwright
         from fab_navegacion import abrir_pagina, seleccionar_dropdown, FuenteRestringida
 
-        url = "https://fab.test/competicion"
+        url = "https://fab.test/cadiz/delegacion-competicion-2740/copa"
+        referencia = "8a123456789abcde-MAD"
+        casos = [
+            (429, "", {}, "limite_solicitudes"),
+            (403, "", {"CF-Mitigated": "challenge"}, "verificacion_indicada"),
+            (200, "<title>Just a moment...</title>", {}, "verificacion_html"),
+            (200, '<title>Verificación</title><form id="challenge-form"></form>', {}, "verificacion_html"),
+        ]
         formulario = """<title>Competición</title><form method="post">
             <select name="grupo" onchange="this.form.submit()">
             <option value="A">A</option><option value="B">B</option></select></form>"""
@@ -118,8 +125,7 @@ class PostbackEnNavegador(unittest.IsolatedAsyncioTestCase):
             ejecutable = shutil.which("google-chrome") or shutil.which("chromium")
             navegador = await pw.chromium.launch(executable_path=ejecutable)
             try:
-                for estado, cuerpo in [(429, ""), (200, "<title>Just a moment...</title>"),
-                                       (200, '<title>Verificación</title><form id="challenge-form"></form>')]:
+                for estado, cuerpo, cabeceras, senal in casos:
                     with self.subTest(estado=estado, cuerpo=cuerpo):
                         pagina = await navegador.new_page()
                         peticiones = []
@@ -132,12 +138,19 @@ class PostbackEnNavegador(unittest.IsolatedAsyncioTestCase):
                             if peticion.method == "GET":
                                 await ruta.fulfill(status=200, content_type="text/html", body=formulario)
                             else:
-                                await ruta.fulfill(status=estado, content_type="text/html", body=cuerpo)
+                                await ruta.fulfill(status=estado, content_type="text/html", body=cuerpo,
+                                                   headers={"CF-Ray": referencia, **cabeceras})
                         await pagina.route("**/*", respuesta)
                         await abrir_pagina(pagina, url)
-                        with self.assertRaises(FuenteRestringida):
+                        with self.assertRaises(FuenteRestringida) as error:
                             await seleccionar_dropdown(pagina, "select", "grupo", "B")
                         self.assertEqual(peticiones, ["GET", "POST"])
+                        diagnostico = error.exception.diagnostico
+                        self.assertEqual(diagnostico["metodo"], "POST")
+                        self.assertEqual(diagnostico["http"], estado)
+                        self.assertEqual(diagnostico["recurso"], "competicion")
+                        self.assertEqual(diagnostico["senal"], senal)
+                        self.assertEqual(diagnostico["cf_ray"], referencia)
                         await pagina.close()
             finally:
                 await navegador.close()

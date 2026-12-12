@@ -24,7 +24,9 @@ class CalendarioCompartido(unittest.TestCase):
         self.navegador.close = AsyncMock()
         self.navegador.is_connected.return_value = True
         self.pagina.locator.return_value.count = AsyncMock(return_value=0)
-        self.enterContext(patch.dict(os.environ, FAB_PAUSA_ARCHIVO=str(carpeta / "pausa.json"), GITHUB_OUTPUT=str(self.salida)))
+        self.enterContext(patch.dict(os.environ, FAB_PAUSA_ARCHIVO=str(carpeta / "pausa.json"),
+                                     GITHUB_OUTPUT=str(self.salida), GITHUB_ENV=str(carpeta / "entorno"),
+                                     GITHUB_STEP_SUMMARY=str(carpeta / "resumen")))
         self.enterContext(patch.object(sys, "argv", ["scraper", "--temporada-sqlite", str(self.base), "--espejo-central"]))
         self.enterContext(patch.dict(calendario._CFG, discover_club_competitions=True))
         fila = dict(fecha="29/11/2026", hora="18:00", marcador_local=60, marcador_visitante=58,

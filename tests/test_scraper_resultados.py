@@ -334,7 +334,7 @@ class ResultPipelineTests(unittest.IsolatedAsyncioTestCase):
             mocks.scrape_otros_grupos_en_fase.assert_not_awaited()
             mocks.actualizar_supabase_resultados.assert_not_called()
             mocks.marcar_supabase_estado.assert_not_called()
-            registrar.assert_called_once_with("7200")
+            registrar.assert_called_once_with("7200", diagnostico=None)
             estado, resueltos = mocks.guardar_intentos.call_args.args
             self.assertEqual(resueltos, set())
             self.assertEqual([estado[p["pid"]]["intentos"] for p in (primero, otro)], [2, 2])

@@ -8,28 +8,37 @@ import re
 import sys
 from tempfile import NamedTemporaryFile
 
+from diagnostico_fab import informar
+
 
 UTC = timezone.utc
 
 
-def fin_pausa(retry_after, *, ahora=None):
-    """Interpreta Retry-After en segundos o como fecha HTTP. Sin indicación se esperan cuatro horas."""
+def _interpretar_espera(retry_after, ahora=None):
+    """Calcula el vencimiento y una indicación publicable sin copiar la cabecera recibida."""
     ahora = (ahora or datetime.now(UTC)).astimezone(UTC)
     valor = (retry_after or "").strip()
     if re.fullmatch(r"[0-9]+", valor):
         try:
-            return ahora + timedelta(seconds=int(valor))
+            segundos = int(valor)
+            return ahora + timedelta(seconds=segundos), f"{segundos} s"
         except (OverflowError, ValueError):
-            return datetime.max.replace(tzinfo=UTC)
+            return datetime.max.replace(tzinfo=UTC), "fuera de rango"
     if valor:
         try:
             fecha = parsedate_to_datetime(valor)
             if fecha.tzinfo is None:
                 fecha = fecha.replace(tzinfo=UTC)
-            return max(ahora, fecha.astimezone(UTC))
+            fecha = fecha.astimezone(UTC)
+            return max(ahora, fecha), fecha.isoformat()
         except (TypeError, ValueError, OverflowError):
             pass
-    return ahora + timedelta(hours=4)
+    return ahora + timedelta(hours=4), "inválido" if valor else "ausente"
+
+
+def fin_pausa(retry_after, *, ahora=None):
+    """Interpreta Retry-After en segundos o como fecha HTTP. Sin indicación se esperan cuatro horas."""
+    return _interpretar_espera(retry_after, ahora)[0]
 
 
 def leer_pausa(ruta):
@@ -44,8 +53,8 @@ def leer_pausa(ruta):
     return fecha.astimezone(UTC)
 
 
-def registrar_restriccion(retry_after):
-    hasta = fin_pausa(retry_after)
+def registrar_restriccion(retry_after, *, diagnostico=None):
+    hasta, indicacion = _interpretar_espera(retry_after)
     archivo = os.environ.get("FAB_PAUSA_ARCHIVO")
     if archivo:
         ruta = Path(archivo)
@@ -66,6 +75,8 @@ def registrar_restriccion(retry_after):
         "La FAB no indicó Retry-After. La espera predeterminada del scraper es de cuatro horas."
     )
     print(f"Consultas aplazadas hasta {hasta.isoformat()}. {cabecera}")
+    if diagnostico is not None:
+        informar(diagnostico, hasta, indicacion)
     return hasta
 
 

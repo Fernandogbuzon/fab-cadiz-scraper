@@ -4,11 +4,23 @@ from contextlib import contextmanager
 import re
 from urllib.parse import urlsplit
 
+from diagnostico_fab import diagnosticar
+
 
 class FuenteRestringida(RuntimeError):
-    def __init__(self, mensaje, retry_after=None):
+    def __init__(self, mensaje, retry_after=None, *, diagnostico=None):
         super().__init__(mensaje)
         self.retry_after = retry_after
+        self.diagnostico = diagnostico
+
+
+def _restriccion(mensaje, respuesta, cabeceras, *, verificacion_html=False):
+    # Un error de diagnóstico nunca debe convertir el rechazo en un fallo recuperable.
+    try:
+        datos = diagnosticar(respuesta, cabeceras, verificacion_html=verificacion_html)
+    except Exception:
+        datos = None
+    return FuenteRestringida(mensaje, cabeceras.get("retry-after"), diagnostico=datos)
 
 
 def comprobar_acceso(respuesta):
@@ -18,8 +30,8 @@ def comprobar_acceso(respuesta):
     headers = {clave.lower(): valor for clave, valor in respuesta.headers.items()}
     retry_after = headers.get("retry-after")
     if (estado in (401, 403, 429) or (estado == 503 and retry_after is not None)
-            or headers.get("cf-mitigated", "").lower() == "challenge"):
-        raise FuenteRestringida(f"Acceso restringido en la FAB (HTTP {estado})", retry_after)
+            or headers.get("cf-mitigated", "").strip().lower() == "challenge"):
+        raise _restriccion(f"Acceso restringido en la FAB (HTTP {estado})", respuesta, headers)
 
 
 @contextmanager
@@ -60,16 +72,19 @@ async def comprobar_documento(page, respuesta, url):
         raise RuntimeError(f"No se pudo leer la página de la FAB (HTTP {respuesta.status})")
     await page.wait_for_load_state("domcontentloaded", timeout=60000)
     comprobar_verificacion(await page.title(), await page.locator("form#challenge-form, #challenge-running").count(),
-                           respuesta.headers.get("retry-after"))
+                           respuesta=respuesta)
 
 
-def comprobar_verificacion(titulo, hay_formulario, retry_after=None):
+def comprobar_verificacion(titulo, hay_formulario, *, respuesta=None):
     if hay_formulario or re.fullmatch(
         r"(?:just a moment|un momento|attention required!?\s*\|\s*cloudflare|access denied|acceso denegado)[\s.…!]*",
         titulo.strip(), re.IGNORECASE,
     ):
-        raise FuenteRestringida("La FAB presentó una página de verificación", retry_after)
-
+        mensaje = "La FAB presentó una página de verificación"
+        if respuesta is None:
+            raise FuenteRestringida(mensaje)
+        cabeceras = {clave.lower(): valor for clave, valor in respuesta.headers.items()}
+        raise _restriccion(mensaje, respuesta, cabeceras, verificacion_html=True)
 
 
 async def pausa(segundos):

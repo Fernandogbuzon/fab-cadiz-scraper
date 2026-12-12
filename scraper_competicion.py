@@ -1389,7 +1389,7 @@ async def scrape_todas(
 
     except Exception as e:
         if isinstance(e, FuenteRestringida):
-            registrar_restriccion(e.retry_after)
+            registrar_restriccion(e.retry_after, diagnostico=e.diagnostico)
         logger.error(f"❌ Error crítico: {e}", exc_info=True)
         run_errors.append({"error": str(e)})
         run_status = "failed"

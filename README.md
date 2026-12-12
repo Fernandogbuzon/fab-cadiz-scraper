@@ -162,7 +162,7 @@ Para guardar un marcador deben coincidir categoría, fase, grupo, fecha y ambos
 equipos en el mismo orden, además de la jornada cuando consta en los dos sitios.
 Una fila ambigua o un marcador parcial quedan para revisión. Un 0–0 requiere una
 declaración explícita de finalización en esa misma fila. Si la FAB restringe el
-acceso, la pasada se detiene y el registro de GitHub indica la causa. Cada
+acceso, la pasada se detiene y el registro de GitHub recoge la respuesta. Cada
 resultado confirmado se entrega por separado para que una corrección concurrente
 afecte sólo a ese partido.
 
@@ -177,6 +177,25 @@ contactar con la FAB. La agenda registra el vencimiento antes de consultar: un
 fallo técnico se reintenta en el siguiente general ordinario y una nueva
 restricción espera a su propio vencimiento. La subida manual de una ficha
 guardada sigue disponible.
+
+### Cómo interpretar un rechazo de la FAB
+
+En GitHub Actions, abre el resumen del turno y busca **Diagnóstico de acceso a la FAB**.
+El registro del paso también incluye una línea JSON con el prefijo `DIAGNOSTICO_FAB`.
+Se genera al guardar la pausa por una respuesta de la FAB. Los turnos aplazados y
+los errores de cuota de CENTRAL se registran por separado.
+
+- Un HTTP 403 sólo indica que se ha denegado la petición. El 429 indica un límite de solicitudes.
+- `verificacion_indicada` identifica una respuesta con `CF-Mitigated: challenge`.
+  `verificacion_html` indica que el documento recibido contenía una página de verificación o denegación.
+- `CF-Ray` y `X-Request-ID`, si se reciben en un formato reconocido, ayudan a localizar la
+  respuesta en los registros del proveedor. Hace falta más información para atribuir el rechazo.
+- La hora de la respuesta y la de reanudación se expresan en UTC. Se distingue el
+  `Retry-After` normalizado de la pausa efectiva compartida por los lectores.
+
+El diagnóstico usa la respuesta del turno programado, sin otras peticiones. Omite las
+cookies, los enlaces completos, el cuerpo de la respuesta y las cabeceras sin filtrar.
+La caché de la pausa sigue guardando únicamente el vencimiento.
 
 ## Coste y fiabilidad
 
