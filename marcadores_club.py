@@ -64,7 +64,8 @@ def leer_ficha_club(url, club, *, conservar_nodos=False, otros_equipos=None):
         with error:
             comprobar_respuesta(error, url)
         raise
-    return extraer_ficha_club(pagina, club, conservar_nodos=conservar_nodos, otros_equipos=otros_equipos, url_ficha=url)
+    return extraer_ficha_club(pagina, club, conservar_nodos=conservar_nodos, otros_equipos=otros_equipos,
+                              url_ficha=url, respuesta=respuesta)
 
 
 def estados_fila(fila, *, incluir_clases=False):
@@ -78,12 +79,14 @@ def estados_fila(fila, *, incluir_clases=False):
     return {(e if isinstance(e, str) else e.text_content()).strip().casefold() for e in elementos}
 
 
-def extraer_ficha_club(pagina, club, *, copia_manual=False, conservar_nodos=False, otros_equipos=None, url_ficha=None):
+def extraer_ficha_club(pagina, club, *, copia_manual=False, conservar_nodos=False, otros_equipos=None,
+                       url_ficha=None, respuesta=None):
     from lxml import html
     documento = html.fromstring(pagina, parser=html.HTMLParser(no_network=True))
     if not copia_manual:
         comprobar_verificacion(documento.xpath("string(//title)"),
-                               documento.xpath("boolean(//form[@id='challenge-form'] | //*[@id='challenge-running'])"))
+                               documento.xpath("boolean(//form[@id='challenge-form'] | //*[@id='challenge-running'])"),
+                               respuesta=respuesta)
     if copia_manual:
         ids = documento.xpath("//@id")
         if len(set(ids)) != len(ids):
@@ -476,7 +479,7 @@ async def main(comprobar=False):
                     raise error
         except Exception as error:
             if isinstance(error, FuenteRestringida):
-                registrar_restriccion(error.retry_after)
+                registrar_restriccion(error.retry_after, diagnostico=error.diagnostico)
             if agenda is not None:
                 agenda.interrumpir_rapidos()
             raise

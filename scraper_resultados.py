@@ -839,7 +839,7 @@ async def actualizar_resultados(headless: bool = False, check_only: bool = False
                     pass
     except Exception as exc:
         if isinstance(exc, FuenteRestringida):
-            registrar_restriccion(exc.retry_after)
+            registrar_restriccion(exc.retry_after, diagnostico=exc.diagnostico)
         run_errors.append({"error": str(exc)})
         for match in pendientes:
             if match['pid'] not in resueltos and match['pid'] not in atendidos:

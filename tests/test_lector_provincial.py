@@ -1,4 +1,6 @@
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -109,8 +111,10 @@ class TemporadaEnNavegador(unittest.TestCase):
         with tempfile.TemporaryDirectory() as carpeta:
             base = Path(carpeta) / "provincial.sqlite"
             pausa = Path(carpeta) / "pausa.json"
+            resumen = Path(carpeta) / "resumen"
             with (
-                patch.dict(os.environ, FAB_PAUSA_ARCHIVO=str(pausa)),
+                patch.dict(os.environ, FAB_PAUSA_ARCHIVO=str(pausa), GITHUB_STEP_SUMMARY=str(resumen),
+                           GITHUB_ENV=str(Path(carpeta) / "entorno"), GITHUB_OUTPUT=str(Path(carpeta) / "salida")),
                 patch.object(sys, "argv", ["scraper", "--temporada-sqlite", str(base), "--headless"]),
                 patch.object(calendario, "COMPETICIONES", []),
                 patch.object(calendario, "COMPETITIONS_FROM_DB", True),
@@ -121,9 +125,12 @@ class TemporadaEnNavegador(unittest.TestCase):
                 calendario.main()
                 calendario.main()
                 self.assertEqual(peticiones, [provincia + "/", url] * 2)
+                self.assertFalse(resumen.exists())
                 cerrado = True
-                with self.assertRaisesRegex(SystemExit, "403"):
+                with redirect_stdout(StringIO()) as registro, self.assertRaisesRegex(SystemExit, "403"):
                     calendario.main()
+                self.assertEqual(registro.getvalue().count("DIAGNOSTICO_FAB "), 1)
+                self.assertIn("competicion 9988", resumen.read_text())
                 with self.assertRaisesRegex(SystemExit, "aplazada"):
                     calendario.main()
                 self.assertEqual(peticiones, [provincia + "/", url] * 3)

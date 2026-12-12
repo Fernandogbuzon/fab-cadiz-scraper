@@ -241,7 +241,7 @@ def turno(args, *, reloj=utc_now, lector=leer_turno, config=None):
                 except FuenteRestringida as error:
                     print(str(error))
                     os.environ["FAB_PAUSA_ARCHIVO"] = str(args.pausa)
-                    registrar_restriccion(error.retry_after)
+                    registrar_restriccion(error.retry_after, diagnostico=error.diagnostico)
                     salida(nuevos=0, datos_cambiados=False, fuente_restringida=True)
                     return 1
                 if cambios:

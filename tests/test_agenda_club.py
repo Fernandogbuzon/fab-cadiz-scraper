@@ -172,7 +172,7 @@ class Agenda(unittest.IsolatedAsyncioTestCase):
                 patch.object(club, "registrar_restriccion") as registrar, patch.object(club, "api_club") as api:
             with self.assertRaises(club.FuenteRestringida):
                 await club.main()
-            registrar.assert_called_once_with("900")
+            registrar.assert_called_once_with("900", diagnostico=None)
             api.assert_not_called()
         self.assertFalse(AgendaClub(self.ruta).activos(ahora))
 

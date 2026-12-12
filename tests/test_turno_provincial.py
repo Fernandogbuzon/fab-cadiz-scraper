@@ -38,7 +38,9 @@ class TurnoProvincial(unittest.TestCase):
         self.args = Namespace(datos=self.raiz / "datos", temporada=T, base=None, operacion="consultar",
                               intentos=self.raiz / "intentos.json", agenda=self.raiz / "agenda.json",
                               pausa=self.raiz / "pausa.json")
-        self.entorno = patch.dict(os.environ, {"GITHUB_OUTPUT": str(self.raiz / "salida")})
+        self.entorno = patch.dict(os.environ, {"GITHUB_OUTPUT": str(self.raiz / "salida"),
+                                              "GITHUB_ENV": str(self.raiz / "entorno"),
+                                              "GITHUB_STEP_SUMMARY": str(self.raiz / "resumen")})
         self.entorno.start()
         self.addCleanup(self.entorno.stop)
 

@@ -1,3 +1,6 @@
+from contextlib import redirect_stdout
+from email.message import Message
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -6,6 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
+from urllib.response import addinfourl
 from unittest.mock import AsyncMock, Mock, patch
 
 import marcadores_club as club
@@ -186,6 +190,55 @@ class Recuperacion(unittest.IsolatedAsyncioTestCase):
             with self.subTest(aviso=aviso), self.assertRaises(club.FuenteRestringida):
                 club.extraer_ficha_club(f"<html>{aviso}</html>", "ADESA 80")
 
+    async def test_un_403_en_reanudacion_informa_una_vez_y_el_siguiente_turno_solo_espera(self):
+        cabeceras = Message()
+        cabeceras["CF-Ray"] = "8a123456789abcde-MAD"
+        cabeceras["Set-Cookie"] = "sesion=privada"
+        cuerpo = BytesIO(b"respuesta privada")
+        cuerpo.read = Mock(side_effect=AssertionError("No debe leerse el cuerpo del 403"))
+        rechazo = HTTPError(FICHA, 403, "Forbidden", cabeceras, cuerpo)
+        with TemporaryDirectory() as carpeta:
+            ruta = Path(carpeta)
+            lote = ruta / "fab-pendientes-prueba"
+            lote.write_text(json.dumps([PARTIDO, {**PARTIDO, "id": "p2", "grupo": "B"}]))
+            entorno = {"FAB_RITMO_CLUB": "reanudar", "RUNNER_TEMP": carpeta, "FAB_PENDIENTES_ARCHIVO": lote.name,
+                       "FAB_PAUSA_ARCHIVO": str(ruta / "pausa"), "GITHUB_STEP_SUMMARY": str(ruta / "resumen")}
+            with (patch.dict(os.environ, entorno, clear=True), redirect_stdout(StringIO()) as registro,
+                  patch.object(club, "build_opener") as cliente, patch.object(club, "api_club") as api,
+                  patch.object(club, "abrir_navegador", new_callable=AsyncMock) as navegador):
+                cliente.return_value.open.side_effect = rechazo
+                with self.assertRaisesRegex(club.FuenteRestringida, "403"):
+                    await club.main()
+                await club.main(comprobar=True)
+                cliente.return_value.open.assert_called_once_with(FICHA, timeout=30)
+                navegador.assert_not_awaited()
+                api.assert_not_called()
+            cuerpo.read.assert_not_called()
+            lineas = [s for s in registro.getvalue().splitlines() if s.startswith("DIAGNOSTICO_FAB ")]
+            self.assertEqual(len(lineas), 1)
+            datos = json.loads(lineas[0].split(" ", 1)[1])
+            self.assertEqual(datos["senal"], "acceso_denegado")
+            self.assertEqual(datos["retry_after"], "ausente")
+            self.assertEqual(datos["cf_ray"], cabeceras["CF-Ray"])
+            self.assertEqual((datos["metodo"], datos["recurso"], datos["id_recurso"]), ("GET", "ficha", 196))
+            self.assertEqual(json.loads((ruta / "pausa").read_text()), {"hasta": datos["pausa_hasta_utc"]})
+            resumen = (ruta / "resumen").read_text()
+            self.assertEqual(resumen.count("Diagnóstico de acceso"), 1)
+            self.assertIn(cabeceras["CF-Ray"], resumen)
+            self.assertNotIn("privada", resumen + registro.getvalue())
+
+    def test_verificacion_html_de_ficha_conserva_referencia_y_espera(self):
+        cabeceras = Message()
+        cabeceras["Retry-After"] = "7200"
+        cabeceras["X-Request-ID"] = "11111111-2222-3333-4444-555555555555"
+        documento = BytesIO(b"<title>Just a moment...</title>")
+        with patch.object(club, "build_opener") as cliente, self.assertRaises(club.FuenteRestringida) as error:
+            cliente.return_value.open.return_value = addinfourl(documento, cabeceras, FICHA, 200)
+            club.leer_ficha_club(FICHA, "ADESA 80")
+        self.assertEqual(error.exception.retry_after, "7200")
+        self.assertEqual(error.exception.diagnostico["senal"], "verificacion_html")
+        self.assertEqual(error.exception.diagnostico["x_request_id"], cabeceras["X-Request-ID"])
+
     async def test_precheck_y_lista_vacia_no_arrancan_navegador_ni_escriben(self):
         with patch.object(club, "api_club", return_value={"partidos": []}) as api:
             await club.main()
@@ -199,6 +252,7 @@ class Recuperacion(unittest.IsolatedAsyncioTestCase):
             with self.subTest(restringida=restringida), TemporaryDirectory() as directorio:
                 salida = Path(directorio, "outputs")
                 with patch.dict(os.environ, {"GITHUB_OUTPUT": str(salida), "RUNNER_TEMP": directorio,
+                                             "GITHUB_ENV": str(Path(directorio, "entorno")),
                                              "FAB_PENDIENTES_ARCHIVO": ""}), patch.object(club, "api_club") as api:
                     api.side_effect = [{"partidos": [PARTIDO]}, {"guardados": 1}]
                     await club.main(comprobar=True)

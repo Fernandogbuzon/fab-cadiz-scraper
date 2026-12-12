@@ -416,7 +416,7 @@ class CalendarFailureTests(unittest.IsolatedAsyncioTestCase):
                 await calendar.scrape_todas(parallel=paralelo)
             self.assertEqual([llamada.args[1] for llamada in leer.await_args_list], [urls[0]])
             guardar.assert_not_called()
-            registrar.assert_called_once_with(None)
+            registrar.assert_called_once_with(None, diagnostico=None)
             self.assertEqual(finalizar.call_args.args[1], "failed")
 
     async def test_initial_page_load_failure_raises_instead_of_empty_success(self):
