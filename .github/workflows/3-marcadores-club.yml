@@ -27,6 +27,7 @@ jobs:
     env:
       FAB_RITMO_CLUB: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '37 9,13,17,21 * * *') && 'general' || 'rapido' }}
       FAB_PAUSA_ARCHIVO: .fab-pausa.json
+      FAB_SOLO_VISIBLES: ${{ vars.FAB_FORMULARIOS_AUTORIZADOS == '1' && '0' || '1' }}
       FAB_ESTADO_CLUB: ${{ github.workspace }}/.fab-agenda-club.json
     steps:
       - uses: actions/checkout@v4

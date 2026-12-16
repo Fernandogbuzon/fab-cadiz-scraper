@@ -241,9 +241,84 @@ def publicar_confirmados(datos, base, temporada):
         return publicar(datos, anterior, temporada)
 
 
+def _actas_de_grupo(db, grupo):
+    """Compara el calendario íntegro antes de admitir un cierre con cambio de fecha."""
+    anteriores = db.execute('SELECT * FROM main.encuentros WHERE group_id=? ORDER BY id', (grupo,)).fetchall()
+    leidos = db.execute('SELECT * FROM parcial.encuentros WHERE group_id=? ORDER BY id', (grupo,)).fetchall()
+    if not anteriores or len(anteriores) != len(leidos):
+        raise ValueError('El grupo ha cambiado de tamaño.')
+    identidad = ('id', 'match_key', 'ronda', 'jornada', 'equipo_local', 'equipo_visitante', 'local', 'visitante')
+    cierres = []
+    for anterior, fila in zip(anteriores, leidos, strict=True):
+        if any(anterior[k] != fila[k] for k in identidad):
+            raise ValueError('El grupo contiene un cambio de identidad.')
+        if anterior['origen_marcador']:
+            if any(anterior[k] != fila[k] for k in (
+                    'fecha', 'fecha_iso', 'estado', 'origen_marcador', 'marcador_local', 'marcador_visitante')):
+                raise ValueError('La captura contradice un marcador anterior.')
+            continue
+        if not fila['origen_marcador']:
+            continue
+        if (anterior['estado'] not in ACTIVE_STATES or fila['estado'] != 'finalizado'
+                or fila['origen_marcador'] != 'fab'):
+            raise ValueError('La captura incluye un cierre incompatible.')
+        if any(anterior[k] != fila[k] for k in ('fecha', 'fecha_iso', 'hora', 'pabellon')):
+            if fila['origen_horario'] != 'fab':
+                raise ValueError('El horario modificado no tiene origen federativo.')
+        cierres.append(fila)
+    # Las fechas de los encuentros sin acta se conservan tal como estaban publicadas.
+    cerrados = {f['id'] for f in cierres}
+    cruces = {(p['fecha_iso'], p['equipo_local'], p['equipo_visitante'])
+              for p in anteriores if p['fecha_iso'] and p['id'] not in cerrados}
+    for fila in cierres:
+        cruce = fila['fecha_iso'], fila['equipo_local'], fila['equipo_visitante']
+        if cruce in cruces:
+            raise ValueError('La fecha coincide con otra jornada de los mismos equipos.')
+        cruces.add(cruce)
+    return cierres
+
+
+def publicar_verificados(datos, base, temporada):
+    """Publica sólo actas cerradas de calendarios completos en una pasada limitada."""
+    with TemporaryDirectory() as tmp:
+        anterior, parcial = Path(tmp)/'anterior.sqlite', Path(tmp)/'parcial.sqlite'
+        previos = restaurar(datos, anterior, temporada)
+        instantanea(base, parcial, temporada)
+        with closing(sqlite3.connect(anterior)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA trusted_schema=OFF')
+            db.execute('ATTACH DATABASE ? AS parcial', (str(parcial),))
+            grupos = db.execute("""
+                SELECT DISTINCT g.id,g.url,g.competicion,a.url AS url_anterior
+                FROM main.grupos a JOIN parcial.grupos g USING (id,clave,competicion,categoria,fase,grupo)
+                JOIN parcial.encuentros c ON c.group_id=g.id
+                JOIN main.encuentros p ON p.group_id=g.id AND p.id=c.id
+                WHERE p.origen_marcador IS NULL AND c.origen_marcador='fab'
+            """).fetchall()
+            for grupo in grupos:
+                url = url_oficial(grupo['url'] or '', 'delegacion-competicion')
+                if grupo['url_anterior']:
+                    coincide = url == grupo['url_anterior']
+                else:
+                    coincide = slugify(unquote(url.rsplit('/', 1)[-1])) == slugify(grupo['competicion'])
+                if not coincide:
+                    raise ValueError('La competición del grupo no coincide con la publicada.')
+                for fila in _actas_de_grupo(db, grupo['id']):
+                    if fila['url_marcador'] != url:
+                        raise ValueError('Acta de otra competición.')
+                    db.execute("""UPDATE encuentros SET marcador_local=:marcador_local,
+                        marcador_visitante=:marcador_visitante, estado='finalizado', origen_marcador='fab',
+                        url_marcador=:url_marcador, fecha=:fecha, fecha_iso=:fecha_iso, hora=:hora,
+                        pabellon=:pabellon, origen_horario=:origen_horario WHERE id=:id""", dict(fila))
+        total = publicar(datos, anterior, temporada)
+        print(f'Actas nuevas verificadas en la lectura parcial: {total - previos}.')
+        return total
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    operaciones = {'publicar': publicar, 'restaurar': restaurar, 'publicar-confirmados': publicar_confirmados}
+    operaciones = {'publicar': publicar, 'restaurar': restaurar, 'publicar-confirmados': publicar_confirmados,
+                   'publicar-verificados': publicar_verificados}
     parser.add_argument('operacion', choices=operaciones)
     parser.add_argument('--datos', type=Path, required=True, help='raíz de la rama de datos')
     parser.add_argument('--temporada', required=True)

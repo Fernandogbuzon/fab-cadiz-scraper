@@ -110,6 +110,18 @@ class TemporadaProvincialTest(unittest.TestCase):
                 a.guardar_grupo([partido()], *GRUPO[:-1], GRUPO[-1].replace("/cadiz/", "/malaga/"))
             self.assertEqual(a.db.execute("SELECT COUNT(*) FROM grupos").fetchone()[0], 0)
 
+    def test_modo_visible_revierte_el_grupo_incompleto_incluso_si_trae_un_resultado(self):
+        with AlmacenTemporada(self.ruta, TEMPORADA) as a:
+            a.guardar_grupo([partido(), partido(local="Otro CB")], *GRUPO)
+            with self.assertRaisesRegex(ValueError, "omite 1"):
+                a.guardar_grupo([resultado()], *GRUPO, exigir_completo=True)
+            with self.assertRaisesRegex(ValueError, "cruces"):
+                a.guardar_grupo([resultado(), partido(local="Otro CB"), partido(local="Nuevo CB")],
+                                *GRUPO, exigir_completo=True)
+            self.assertEqual(a.db.execute("SELECT COUNT(*), SUM(es_resultado) FROM partidos").fetchone()[:], (2, 0))
+            a.guardar_grupo([resultado(), partido(local="Otro CB")], *GRUPO, exigir_completo=True)
+            self.assertEqual(a.db.execute("SELECT SUM(es_resultado) FROM partidos").fetchone()[0], 1)
+
     def test_fuente_real_y_cobertura_del_grupo_sin_borrar_ausentes(self):
         fuente = "https://www.andaluzabaloncesto.org/cadiz/resultados-club-10/cadiz"
         with AlmacenTemporada(self.ruta, TEMPORADA) as a:

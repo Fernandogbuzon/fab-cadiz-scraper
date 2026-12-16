@@ -6,11 +6,23 @@ los clubes.
 
 ## Resultados de todos los clubes de Cádiz
 
-El calendario provincial parte del índice público de Cádiz. Recorre las
-competiciones, categorías, fases y grupos publicados para la temporada de
-`team_config.json`. Usa un navegador en serie y comparte la pausa de acceso
-con los demás lectores. Un rechazo de la FAB detiene la pasada. Los grupos ya
-guardados se pueden consultar aunque la pasada termine con incidencias.
+### Cobertura automática mientras la FAB solicita verificación
+
+Por defecto, los tres trabajos de GitHub Actions usan `FAB_SOLO_VISIBLES=1`.
+El calendario abre el índice de Cádiz y lee sólo el grupo que ya aparece en
+cada competición configurada. Comprueba los filtros antes y después de leer
+la tabla. El detector cuenta candidatos en la copia SQLite sin consultar
+CENTRAL ni abrir un navegador. El recuperador de ADESA usa una sola ficha
+pública por turno con candidatos. Si se deniega el acceso, se conserva la
+pausa compartida. Un recuento local o una pausa no acreditan una actualización.
+
+La cobertura es parcial. Los grupos que necesitan cambiar los filtros y no
+figuran en la ficha de ADESA quedan pendientes. Una vez autorizado el uso
+de los formularios por la Federación, se puede reactivar el recorrido de
+categorías, fases y grupos descrito más abajo estableciendo la variable del
+repositorio `FAB_FORMULARIOS_AUTORIZADOS` a `1`. Se mantienen todas las pausas.
+
+### Publicación y conservación de actas
 
 El workflow **1. Calendario** reutiliza la edición guardada de la temporada. En modo
 `automatico`, una misma lectura genera la captura provincial y permite actualizar
@@ -23,8 +35,19 @@ La rama `datos-cadiz` conserva cada temporada en `temporadas/AAAA-AAAA`. Los
 encuentros, los resultados y las huellas de verificación se publican juntos.
 Una pasada completa puede incorporar partidos. Si algunos grupos quedan pendientes
 de revisión, una lectura que haya terminado puede aportar los marcadores de encuentros
-ya publicados cuya identidad se haya comprobado. Una denegación de acceso interrumpe
-la publicación del calendario. El recuperador de ADESA adelanta los marcadores
+ya publicados cuya identidad se haya comprobado.
+
+Si la FAB interrumpe la navegación, el turno sigue marcado como fallido.
+Tras guardar la pausa, se pueden publicar las actas de los grupos verificados
+antes del rechazo, siempre que se haya restaurado la edición anterior.
+Tanto en ese caso como en la lectura limitada, `publicar-verificados` compara
+el grupo entero y sólo admite cierres nuevos con identidad y origen oficiales.
+Conserva las actas anteriores y permite rectificar la fecha de un partido
+que acaba de finalizar si no hay otra jornada que pueda confundirse con él.
+En modo limitado se revierte cada grupo incompleto en SQLite antes de procesar
+el siguiente. El resumen de Actions identifica la cobertura parcial.
+
+El recuperador de ADESA adelanta los marcadores
 aceptados por CLUB. Si la misma ficha de la FAB muestra encuentros terminados
 entre otros clubes, comprueba su grupo, jornada, fecha y equipos contra los
 partidos pendientes de la edición provincial. Esto aprovecha la consulta ya
@@ -55,7 +78,7 @@ es `python scraper_competicion.py --temporada-sqlite cadiz.sqlite`.
 
 ## Categorías y equipos de ADESA 80
 
-En 2026/27 se siguen completas las Copas Andalucía A y B, Primer Año, Liga
+En 2026/27 el recorrido con formularios cubre las Copas Andalucía A y B, Primer Año, Liga
 Pre-Minibasket y Programa Babybasket. En cada pasada general se recorren las
 categorías, fases y grupos publicados por la FAB. Con `discover_club_competitions`
 activado también se explora el índice de Cádiz. En las competiciones adicionales
@@ -85,9 +108,9 @@ Los horarios de los workflows usan `timezone: Europe/Madrid`:
 
 | Trabajo | Programación |
 | --- | --- |
-| Calendario completo | Cada día a las **12:17** y **23:47** |
+| Calendario provincial | Cada día a las **12:17** y **23:47** |
 | Detector ligero | Cada 10 minutos, de **07:07 a 01:57**, todos los días |
-| Navegador de resultados | Solo cuando el detector encuentra consultas vencidas |
+| Navegador de resultados | Sólo con formularios habilitados y consultas vencidas |
 | Recuperación general de CLUB | Cada día a las **09:37**, **13:37**, **17:37** y **21:37** |
 | Ficha de CLUB durante una jornada | Comprobación cada **15 minutos de 08:07 a 01:52**, si hay un partido en su ventana y acceso reciente a la ficha |
 
@@ -95,7 +118,7 @@ La primera consulta espera hasta **hora publicada + `match_duration_hours`**
 (actualmente una hora). El comienzo del partido se deduce de su horario publicado.
 Los partidos sin fecha confirmada se recogen en las pasadas generales.
 
-Si CENTRAL responde HTTP 402, el detector rápido restaura la edición SQLite de
+Con los formularios habilitados, si CENTRAL responde HTTP 402, el detector rápido restaura la edición SQLite de
 la temporada activa y cuenta pendientes de todos los clubes gaditanos. Durante
 la pausa compartida se omite el turno. Una vez vencida, el detector espera una
 lectura correcta de la ficha de ADESA posterior a la pausa antes de consultar
@@ -103,7 +126,7 @@ el calendario. Cada turno revisa como máximo dos grupos. Tienen prioridad los
 partidos con horario. Los huecos disponibles permiten revisar citas de ayer sin
 hora, entre las 09:00 y las 21:00, con cuatro horas entre consultas.
 
-La rama `datos-cadiz` recibe únicamente marcadores nuevos de partidos conocidos,
+En el detector rápido, la rama `datos-cadiz` recibe únicamente marcadores nuevos de partidos conocidos,
 tras cotejar fecha, jornada, grupo y equipos. Un rechazo de la FAB descarta la
 pasada y registra la siguiente pausa. El resumen de Actions indica el origen
 consultado, los candidatos y los resultados añadidos.
@@ -141,7 +164,7 @@ El workflow `3-marcadores-club.yml` consulta los partidos pendientes de la tempo
 en la copia de CLUB. Funciona incluso cuando CENTRAL está restringida y también
 recupera marcadores que la FAB publica tarde. Requiere el secreto dedicado
 `FAB_MARCADORES_TOKEN` para leer candidatos y entregar marcadores en
-`https://adesa80.com/api/jobs/marcadores-fab`. El precheck entrega los candidatos al trabajador en un archivo temporal privado de esa ejecución. Si falta un resultado en la ficha, Playwright abre el Chrome que incluye el runner.
+`https://adesa80.com/api/jobs/marcadores-fab`. El precheck entrega los candidatos al trabajador en un archivo temporal privado de esa ejecución. Con los formularios habilitados, Playwright puede abrir Chrome si falta un resultado en la ficha.
 
 En cada pasada general el job guarda los horarios conocidos de ayer, hoy y
 mañana del calendario de CLUB. Los turnos rápidos usan esa agenda y una
@@ -153,7 +176,7 @@ con ese inicio. CLUB admite publicar desde las dos horas, o al día siguiente
 si falta la hora. Los encuentros antiguos y sin hora siguen en la pasada general.
 
 La [ficha oficial de ADESA 80](https://www.andaluzabaloncesto.org/cadiz/resultados-club-196/adesa-80)
-reúne los calendarios del club en una sola página. Si un partido sigue sin
+reúne los calendarios del club en una sola página. Con los formularios habilitados, si un partido sigue sin
 marcador confirmado o la ficha sufre un fallo técnico, la pasada general consulta el calendario
 individual de su grupo. Cada pasada abre como máximo 12 grupos individuales y
 rota el primero. Sólo admite las competiciones incluidas en `team_config.json`.
@@ -171,7 +194,7 @@ respetan la fecha o los segundos de `Retry-After` y esperan cuatro horas si
 la cabecera falta o es inválida. Tras vencer la pausa, el primer turno permitido
 de CLUB comprueba todos los pendientes, incluidos los antiguos o sin hora. Si
 es rápido y hay candidatos, lee una sola ficha del club. Los calendarios por
-grupo quedan para el general ordinario. La lectura válida de la ficha vuelve
+grupo quedan para el general ordinario con formularios habilitados. La lectura válida de la ficha vuelve
 a habilitar la agenda rápida. Si CLUB no tiene pendientes, el turno termina sin
 contactar con la FAB. La agenda registra el vencimiento antes de consultar: un
 fallo técnico se reintenta en el siguiente general ordinario y una nueva

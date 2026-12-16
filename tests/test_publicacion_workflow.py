@@ -104,16 +104,50 @@ class PublicacionWorkflow(unittest.TestCase):
         flujo = FLUJO.read_text()
         lectura, publicacion = flujo.split('  publicar-web:\n', 1)
         self.assertNotIn('contents: write', lectura)
-        self.assertIn("steps.exportar.outputs.estado == 'success'", lectura)
-        self.assertIn("env.FAB_PAUSA_NUEVA != 'true'", lectura)
-        self.assertIn("steps.semilla.outputs.arbol != 'nuevo'", lectura)
-        self.assertIn("steps.provincial.outputs.provincial_recorrida == 'true' || steps.scraping.outputs.provincial_recorrida == 'true'", lectura)
+        paso = lectura.split("id: preparar_web\n", 1)[1].split("run: |", 1)[0]
+        self.assertIn("github.ref == 'refs/heads/main' && steps.pausa.outputs.permitido == 'true'", paso)
+        self.assertIn("steps.semilla.outcome == 'success' && steps.exportar.outputs.con_partidos == 'true'", paso)
+        self.assertIn("(env.FAB_PAUSA_NUEVA != 'true' || steps.guardar_pausa.outcome == 'success')", paso)
+        self.assertIn("steps.exportar.outputs.estado == 'success' ||", paso)
+        self.assertIn("steps.semilla.outputs.arbol != '' && steps.semilla.outputs.arbol != 'nuevo'", paso)
+        self.assertIn("steps.provincial.outputs.provincial_recorrida == 'true' || steps.scraping.outputs.provincial_recorrida == 'true'", paso)
+        for lector in ("provincial", "scraping"):
+            self.assertIn(f"steps.{lector}.outcome == 'failure' && steps.{lector}.outputs.provincial_interrumpida == 'true'", paso)
         self.assertIn("steps.provincial.outputs.provincial_completa == 'true' || steps.scraping.outputs.provincial_completa == 'true'", lectura)
         self.assertIn("github.ref == 'refs/heads/main'", publicacion)
         self.assertIn('uses: ./.github/workflows/publicar-edicion-provincial.yml', publicacion)
         self.assertIn('paquete: ${{ needs.actualizar-calendario.outputs.paquete }}', publicacion)
         self.assertIn('artifact-ids: ${{ inputs.paquete }}', ESCRITOR.read_text())
         self.assertNotIn('--force', ESCRITOR.read_text())
+
+    def test_la_pausa_solo_admite_cotejar_grupos_verificados_antes_de_la_interrupcion(self):
+        paso = FLUJO.read_text().split("id: preparar_web\n", 1)[1].split("      - name:", 1)[0]
+        # Ejecutar la decisión del paso real sin invocar el publicador.
+        seleccion = paso.split("run: |\n", 1)[1].split('python scripts/publicar_temporada_web.py "$modalidad"', 1)[0]
+        shell = textwrap.dedent(seleccion) + '\necho "$modalidad"'
+        casos = [
+            ("visible", False, False, False, "publicar-verificados"),
+            ("visible", True, False, False, ""),
+            ("success", False, False, True, "publicar"),
+            ("failure", False, False, True, "publicar-confirmados"),
+            ("failure", True, True, False, "publicar-verificados"),
+            ("failure", True, False, False, ""),
+            ("failure", False, True, False, ""),
+            ("failure", True, True, True, ""),
+            ("failure", True, False, True, ""),
+            ("success", True, True, False, ""),
+            ("success", True, False, True, ""),
+            ("failure", False, False, False, ""),
+        ]
+        for estado, pausa, interrumpida, recorrida, esperado in casos:
+            with self.subTest(estado=estado, pausa=pausa, interrumpida=interrumpida, recorrida=recorrida):
+                env = dict(os.environ, ESTADO=estado, FAB_PAUSA_NUEVA="true" if pausa else "",
+                           FAB_SOLO_VISIBLES="1" if estado == "visible" else "0",
+                           INTERRUMPIDA=str(interrumpida).lower(), RECORRIDA=str(recorrida).lower(),
+                           GITHUB_STEP_SUMMARY=os.devnull)
+                salida = subprocess.run(["bash", "-eu", "-c", shell], env=env, check=True,
+                                        text=True, capture_output=True)
+                self.assertEqual(salida.stdout.strip(), esperado)
 
     def test_el_paso_publica_una_temporada_y_respeta_cambios_concurrentes(self):
         codigo = ESCRITOR.read_text().split('- name: Publicar la edición completa en datos-cadiz\n', 1)[1]

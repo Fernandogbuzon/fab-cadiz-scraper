@@ -86,6 +86,19 @@ class Recuperacion(unittest.IsolatedAsyncioTestCase):
         _, _, guardar = await self.con_ficha([PARTIDO], cero)
         self.assertEqual(guardar.call_count, 1)
 
+    async def test_ficha_no_envia_un_marcador_de_adesa_en_juego_o_parcial(self):
+        for documento in (
+            HTML_FICHA.replace("fila_color_tabla", "estado-en-juego"),
+            HTML_FICHA.replace("Local</td>", '<i class="estado-partido">Marcador parcial</i></td>'),
+        ):
+            grupos = club.extraer_ficha_club(documento, "ADESA 80")
+            fuente, guardar = AsyncMock(), Mock()
+            with patch.object(club, "leer_ficha_club", return_value=grupos):
+                await club.recuperar([PARTIDO], {**CONFIG, "club_results_url": FICHA}, fuente, guardar,
+                                     solo_ficha=True)
+            fuente.assert_not_awaited()
+            guardar.assert_not_called()
+
     async def test_entrega_no_confirmada_desde_la_ficha_no_se_repite_en_el_calendario(self):
         errores, fuente, guardar = await self.con_ficha([PARTIDO], guardar=Mock(side_effect=RuntimeError("HTTP 409")))
         self.assertTrue(errores)
@@ -211,6 +224,8 @@ class Recuperacion(unittest.IsolatedAsyncioTestCase):
                     await club.main()
                 await club.main(comprobar=True)
                 cliente.return_value.open.assert_called_once_with(FICHA, timeout=30)
+                self.assertEqual(cliente.return_value.addheaders,
+                                 [("User-Agent", "ADESA80-Resultados/1.0 (+https://adesa80.com/resultados/cadiz)")])
                 navegador.assert_not_awaited()
                 api.assert_not_called()
             cuerpo.read.assert_not_called()
@@ -226,6 +241,16 @@ class Recuperacion(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resumen.count("Diagnóstico de acceso"), 1)
             self.assertIn(cabeceras["CF-Ray"], resumen)
             self.assertNotIn("privada", resumen + registro.getvalue())
+
+    async def test_general_sin_formularios_consulta_una_sola_ficha_para_todos(self):
+        with (patch.dict(os.environ, FAB_RITMO_CLUB="general", FAB_SOLO_VISIBLES="1", clear=True),
+              patch.object(club, "api_club", return_value={"partidos": [PARTIDO]}) as api,
+              patch.object(club, "leer_ficha_club", return_value={}) as ficha,
+              patch.object(club, "abrir_navegador", new_callable=AsyncMock) as navegador):
+            await club.main()
+            ficha.assert_called_once()
+            api.assert_called_once_with()
+            navegador.assert_not_awaited()
 
     def test_verificacion_html_de_ficha_conserva_referencia_y_espera(self):
         cabeceras = Message()

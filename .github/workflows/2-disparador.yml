@@ -30,6 +30,7 @@ jobs:
     env:
       TZ: Europe/Madrid
       FAB_PAUSA_ARCHIVO: .fab-pausa.json
+      FAB_SOLO_VISIBLES: ${{ vars.FAB_FORMULARIOS_AUTORIZADOS == '1' && '0' || '1' }}
       SCRAPER_PENDING_FILE: .scraper-pending.json
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
@@ -51,9 +52,17 @@ jobs:
         env:
           CENTRAL_SUPABASE_URL: ${{ secrets.CENTRAL_SUPABASE_URL }}
           CENTRAL_SUPABASE_SERVICE_KEY: ${{ secrets.CENTRAL_SUPABASE_SERVICE_KEY }}
-        run: python3 scraper_precheck.py --respaldo-provincial
+        run: |
+          if [[ "$FAB_SOLO_VISIBLES" == 1 ]]; then
+            temporada=$(python3 -c 'import json; print(json.load(open("team_config.json"))["season"])')
+            [[ "$temporada" =~ ^[0-9]{4}-[0-9]{4}$ ]]
+            echo 'destino=temporada-provincial-sqlite' >> "$GITHUB_OUTPUT"
+            echo "temporada=$temporada" >> "$GITHUB_OUTPUT"
+          else
+            python3 scraper_precheck.py --respaldo-provincial
+          fi
 
-      - name: Recuperar la edición provincial ante un HTTP 402 de CENTRAL
+      - name: Recuperar la edición provincial para contar pendientes
         if: steps.check.outputs.destino == 'temporada-provincial-sqlite'
         uses: actions/checkout@v4
         with:
@@ -117,21 +126,21 @@ jobs:
             --agenda .fab-agenda-club.json --intentos .fab-intentos-provinciales.json
 
       - name: Setup Python
-        if: steps.check.outputs.pendientes == 'true' || steps.comprobar_provincia.outputs.pendientes == 'true'
+        if: env.FAB_SOLO_VISIBLES == '0' && (steps.check.outputs.pendientes == 'true' || steps.comprobar_provincia.outputs.pendientes == 'true')
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
           cache: 'pip'
 
       - name: Cache Playwright
-        if: steps.check.outputs.pendientes == 'true'
+        if: env.FAB_SOLO_VISIBLES == '0' && steps.check.outputs.pendientes == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
 
       - name: Instalar dependencias de scraping
-        if: steps.check.outputs.pendientes == 'true' || steps.comprobar_provincia.outputs.pendientes == 'true'
+        if: env.FAB_SOLO_VISIBLES == '0' && (steps.check.outputs.pendientes == 'true' || steps.comprobar_provincia.outputs.pendientes == 'true')
         env:
           DESTINO: ${{ steps.check.outputs.destino }}
         run: |
@@ -144,7 +153,7 @@ jobs:
 
       - name: Scraping de resultados
         id: scraping
-        if: steps.check.outputs.pendientes == 'true'
+        if: env.FAB_SOLO_VISIBLES == '0' && steps.check.outputs.pendientes == 'true'
         env:
           CENTRAL_SUPABASE_URL: ${{ secrets.CENTRAL_SUPABASE_URL }}
           CENTRAL_SUPABASE_SERVICE_KEY: ${{ secrets.CENTRAL_SUPABASE_SERVICE_KEY }}
@@ -155,7 +164,7 @@ jobs:
 
       - name: Consultar los grupos provinciales con partidos pendientes
         id: consultar_provincia
-        if: steps.pausa.outputs.permitido == 'true' && steps.comprobar_provincia.outputs.pendientes == 'true'
+        if: env.FAB_SOLO_VISIBLES == '0' && steps.pausa.outputs.permitido == 'true' && steps.comprobar_provincia.outputs.pendientes == 'true'
         env:
           TEMPORADA: ${{ steps.check.outputs.temporada }}
           FAB_CANAL_NAVEGADOR: chrome
@@ -214,7 +223,11 @@ jobs:
             if [[ "$PERMITIDO" != true ]]; then
               echo 'Consulta omitida. Comprueba el registro de la pausa de la FAB.'
             elif [[ "$DESTINO" == temporada-provincial-sqlite ]]; then
-              echo "CENTRAL respondió HTTP 402. Partidos provinciales candidatos: ${NUM_PROVINCIA:-sin comprobar}."
+              if [[ "${FAB_SOLO_VISIBLES:-0}" == 1 ]]; then
+                echo "Recuento SQLite sin consultar CENTRAL. Partidos provinciales candidatos: ${NUM_PROVINCIA:-sin comprobar}."
+              else
+                echo "CENTRAL respondió HTTP 402. Partidos provinciales candidatos: ${NUM_PROVINCIA:-sin comprobar}."
+              fi
               case "$MOTIVO" in
                 sin_acceso_acreditado) echo 'Recuento local. Se espera una lectura correcta de la FAB registrada por ADESA.' ;;
                 sin_pendientes) echo 'Ningún candidato para esta franja. Sin consulta a la FAB.' ;;
@@ -233,6 +246,9 @@ jobs:
               fi
             else
               echo 'No se pudo completar la comprobación de CENTRAL.'
+            fi
+            if [[ "$PERMITIDO" == true && "${FAB_SOLO_VISIBLES:-0}" == 1 ]]; then
+              echo 'Sólo detección. Los formularios están en pausa. La ficha de ADESA se procesa en el turno 3.'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 

@@ -15,6 +15,17 @@ def paso(id_paso):
 
 
 class DetectorProvincialWorkflowTests(unittest.TestCase):
+    def test_sin_formularios_el_detector_usa_sqlite_sin_conectar_a_central(self):
+        shell = textwrap.dedent(paso('check').split('run: |\n')[1])
+        with tempfile.TemporaryDirectory() as carpeta:
+            salida = Path(carpeta) / 'salida'
+            (Path(carpeta) / 'team_config.json').write_text('{"season":"2026-2027"}')
+            entorno = dict(os.environ, GITHUB_OUTPUT=str(salida), FAB_SOLO_VISIBLES='1')
+            subprocess.run(['bash', '-eu', '-c', shell], cwd=carpeta, env=entorno, check=True)
+            self.assertEqual(salida.read_text().splitlines(), ['destino=temporada-provincial-sqlite', 'temporada=2026-2027'])
+        for lector in ('scraping', 'consultar_provincia'):
+            self.assertIn("env.FAB_SOLO_VISIBLES == '0'", paso(lector))
+
     def test_solo_prepara_el_respaldo_con_402_y_solo_publica_cambios_verificados(self):
         self.assertIn("steps.pausa.outputs.permitido == 'true'", paso('check'))
         self.assertIn('scraper_precheck.py --respaldo-provincial', paso('check'))
@@ -45,6 +56,7 @@ class DetectorProvincialWorkflowTests(unittest.TestCase):
         turnos = [
             ({'PERMITIDO': 'false'}, 'Consulta omitida.', 'HTTP 402'),
             ({'MOTIVO': 'sin_acceso_acreditado'}, 'Recuento local.', 'Marcadores nuevos'),
+            ({'FAB_SOLO_VISIBLES':'1'}, 'Recuento SQLite sin consultar CENTRAL', 'HTTP 402'),
             ({'MOTIVO': 'sin_pendientes', 'NUM_PROVINCIA': '0'}, 'Ningún candidato', 'Marcadores nuevos'),
             ({'RESTRINGIDA': 'true', 'NUEVOS': '0'}, 'No se publicó el lote.', 'Marcadores nuevos'),
             ({'NUEVOS': '2'}, 'Marcadores nuevos confirmados en SQLite: 2', 'restringió el acceso'),
