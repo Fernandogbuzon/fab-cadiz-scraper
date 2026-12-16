@@ -7,7 +7,8 @@ import tempfile
 import unittest
 from contextlib import closing
 
-from scripts.publicar_temporada_web import HUELLAS, RESULTADOS, SQLITE, publicar, publicar_confirmados, restaurar
+from scripts.publicar_temporada_web import (HUELLAS, RESULTADOS, SQLITE, publicar,
+                                           publicar_confirmados, publicar_verificados, restaurar)
 from scripts.temporada_provincial import AlmacenTemporada
 
 
@@ -107,6 +108,47 @@ class EdicionWebTests(unittest.TestCase):
             db.execute("UPDATE encuentros SET origen_marcador='central',url_marcador=NULL WHERE local='Sanlúcar'")
         self.assertEqual(publicar_confirmados(self.datos, copia, T), 2)
         self.assertEqual(publicar_confirmados(self.datos, self.base, T), 3)
+
+    def test_pausa_solo_rescata_finales_del_grupo_completo_incluso_si_cambio_la_fecha(self):
+        self.actas.append(partido('CB Aplazado'))
+        with AlmacenTemporada(self.base, T) as a:
+            a.guardar_grupo(self.actas, *GRUPO)
+        publicar(self.datos, self.base, T)
+        self.actas[2] = dict(partido('Sanlúcar', (70, 50), '08/10/2024'), hora='17:30', pabellon='Otra pista')
+        self.actas[3]['hora'] = '09:15'
+        with AlmacenTemporada(self.base, T) as a:
+            a.guardar_grupo(self.actas, *GRUPO)
+        self.assertEqual(publicar_verificados(self.datos, self.base, T), 3)
+        destino = self.raiz/'rescate.sqlite'
+        restaurar(self.datos, destino, T)
+        with closing(sqlite3.connect(destino)) as db:
+            self.assertEqual(db.execute("""SELECT fecha,hora,pabellon,marcador_local,marcador_visitante
+                FROM partidos WHERE local='Sanlúcar'""").fetchone(), ('08/10/2024','17:30','Otra pista',70,50))
+            self.assertEqual(db.execute("SELECT hora FROM partidos WHERE local='CB Aplazado'").fetchone(), ('12:30',))
+        antes = self.huellas()
+        self.assertEqual(publicar_verificados(self.datos, self.base, T), 3)
+        self.assertEqual(antes, self.huellas())
+
+    def test_pausa_descarta_capturas_incompletas_conflictivas_o_de_otra_competicion(self):
+        self.actas[2] = partido('Sanlúcar', (70, 50))
+        with AlmacenTemporada(self.base, T) as a:
+            a.guardar_grupo(self.actas, *GRUPO)
+        antes = self.huellas()
+        for sql in ("DELETE FROM encuentros WHERE local='Jerez'",
+                    "UPDATE encuentros SET jornada='Otra jornada' WHERE local='Jerez'",
+                    "UPDATE encuentros SET marcador_visitante=19 WHERE local='Jerez'",
+                    "UPDATE encuentros SET match_key='otra' WHERE local='Sanlúcar'",
+                    "UPDATE encuentros SET url_marcador='https://otra.test/' WHERE local='Sanlúcar'",
+                    "UPDATE encuentros SET fecha_iso='2099-12-01' WHERE local='Sanlúcar'",
+                    "UPDATE grupos SET url=replace(url, '-11/', '-12/')"):
+            with self.subTest(sql=sql):
+                propuesta = self.raiz/'propuesta.sqlite'
+                propuesta.write_bytes(self.base.read_bytes())
+                with closing(sqlite3.connect(propuesta)) as db, db:
+                    db.execute(sql)
+                with self.assertRaises(ValueError):
+                    publicar_verificados(self.datos, propuesta, T)
+                self.assertEqual(antes, self.huellas())
 
     def test_fuente_de_una_semilla_sin_url_de_grupo(self):
         datos = self.raiz/'sembrada'

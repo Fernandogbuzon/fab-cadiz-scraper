@@ -225,6 +225,16 @@ async def obtener_opciones(page, selector: str) -> list[dict]:
     )
 
 
+async def opciones_calendario(page, selector, solo_visibles):
+    opciones = [o for o in await obtener_opciones(page, selector) if o["value"]]
+    if solo_visibles:
+        valor = await page.locator(selector).input_value()
+        opciones = [o for o in opciones if o["value"] == valor]
+        if len(opciones) != 1:
+            raise CalendarioIncompleto("La página no identifica un filtro activo inequívoco.")
+    return opciones
+
+
 # ─── Extracción de partidos ──────────────────────────────────────────────────
 
 class CalendarioIncompleto(RuntimeError):
@@ -1059,6 +1069,7 @@ def partidos_de_temporada(partidos: list[dict], temporada: str) -> tuple[list[di
 async def scrape_una_competicion(
     page, url: str, filtro_cat: Optional[str] = None, solo_grupos_club: bool = False,
     errores_grupo: Optional[list] = None, *, almacen=None, espejo=None, grupos_verificados=None,
+    solo_visibles=False,
 ) -> tuple[int, str, int, int]:
     """Scrapea una competición completa.
     Devuelve (total_partidos, comp_carpeta, grupos_escritos, grupos_saltados)."""
@@ -1091,8 +1102,7 @@ async def scrape_una_competicion(
     logger.info(f"📂 Carpeta: {comp_carpeta}")
 
     # Leer categorías
-    categorias = await obtener_opciones(page, SEL_CAT)
-    categorias = [c for c in categorias if c["value"]]
+    categorias = await opciones_calendario(page, SEL_CAT, solo_visibles)
     logger.info(f"📋 Categorías: {len(categorias)}")
     for c in categorias:
         logger.info(f"   - {c['text']}")
@@ -1120,15 +1130,14 @@ async def scrape_una_competicion(
         logger.info(f"\n{'─' * 55}")
         logger.info(f"📂 CATEGORÍA: {cat_nombre}")
 
-        ok = await seleccionar_dropdown(page, SEL_CAT, DDL_CATEGORIAS, cat_value)
+        ok = solo_visibles or await seleccionar_dropdown(page, SEL_CAT, DDL_CATEGORIAS, cat_value)
         if not ok:
             raise RuntimeError(f"No se pudo seleccionar la categoría {cat_nombre}")
         # Esperar a que las fases se carguen antes de leerlas
         await esperar_dropdown_con_opciones(page, SEL_FASE)
 
         # Leer fases
-        fases = await obtener_opciones(page, SEL_FASE)
-        fases = [f for f in fases if f["value"]]
+        fases = await opciones_calendario(page, SEL_FASE, solo_visibles)
         logger.info(f"  📑 Fases: {[f['text'] for f in fases]}")
 
         if not fases:
@@ -1145,15 +1154,14 @@ async def scrape_una_competicion(
             fase_value = fase["value"]
             logger.info(f"  📄 Fase: {fase_nombre}")
 
-            ok = await seleccionar_dropdown(page, SEL_FASE, DDL_FASES, fase_value)
+            ok = solo_visibles or await seleccionar_dropdown(page, SEL_FASE, DDL_FASES, fase_value)
             if not ok:
                 raise RuntimeError(f"No se pudo seleccionar la fase {fase_nombre}")
             # Esperar a que los grupos se carguen antes de leerlos
             await esperar_dropdown_con_opciones(page, SEL_GRUPO)
 
             # Leer grupos
-            grupos = await obtener_opciones(page, SEL_GRUPO)
-            grupos = [g for g in grupos if g["value"]]
+            grupos = await opciones_calendario(page, SEL_GRUPO, solo_visibles)
             logger.info(f"    📁 Grupos: {[g['text'] for g in grupos]}")
 
             if not grupos:
@@ -1172,14 +1180,14 @@ async def scrape_una_competicion(
 
                 if almacen is not None:
                     await pausa(0.7)
-                ok = await seleccionar_dropdown(page, SEL_GRUPO, DDL_GRUPOS, grupo_value)
+                ok = solo_visibles or await seleccionar_dropdown(page, SEL_GRUPO, DDL_GRUPOS, grupo_value)
                 if not ok:
                     raise RuntimeError(f"No se pudo seleccionar el grupo {grupo_nombre}")
 
                 # Asegurar tab CALENDARIO activo
                 try:
                     cal_tab = page.locator("#calendario-tab")
-                    if await cal_tab.count() > 0:
+                    if not solo_visibles and await cal_tab.count() > 0:
                         aria = await cal_tab.get_attribute("aria-selected")
                         if aria != "true":
                             await cal_tab.click()
@@ -1193,6 +1201,10 @@ async def scrape_una_competicion(
                     if almacen is not None:
                         comprobar_ruta_provincial(page.url, url)
                     partidos = await extraer_partidos(page, cat_nombre, fase_nombre, grupo_nombre, comp_nombre)
+                    if solo_visibles:
+                        for selector, valor in ((SEL_CAT, cat_value), (SEL_FASE, fase_value), (SEL_GRUPO, grupo_value)):
+                            if await page.locator(selector).input_value() != valor:
+                                raise CalendarioIncompleto("El calendario cambió de grupo durante la lectura.")
                     if not partidos:
                         if almacen is not None:
                             raise CalendarioIncompleto(f"No hay partidos verificables en {cat_nombre} / {fase_nombre} / {grupo_nombre}.")
@@ -1201,9 +1213,14 @@ async def scrape_una_competicion(
                     if almacen is not None:
                         partidos_completos = partidos
                         partidos, incidencias = partidos_de_temporada(partidos, SEASON)
+                        if solo_visibles and incidencias:
+                            raise CalendarioIncompleto(" / ".join(incidencias))
                         if partidos:
                             try:
-                                hubo_cambios = almacen.guardar_grupo(partidos, cat_nombre, grupo_nombre, fase_nombre, comp_nombre, url)
+                                hubo_cambios = almacen.guardar_grupo(
+                                    partidos, cat_nombre, grupo_nombre, fase_nombre, comp_nombre, url,
+                                    exigir_completo=solo_visibles,
+                                )
                             except ValueError as error:
                                 raise CalendarioIncompleto(str(error)) from error
                             incidencias.extend(almacen.incidencias)
@@ -1297,7 +1314,11 @@ async def scrape_todas(
     grupos_verificados = set()
     recorrido_fiable = True
     provincial_completa = False
+    solo_visibles = os.environ.get("FAB_SOLO_VISIBLES") == "1"
     fallo_navegador = asyncio.Event()
+
+    def navegador_disponible():
+        return not fallo_navegador.is_set() and not page.is_closed() and browser.is_connected()
 
     try:
         pw, browser, context, page = await crear_browser(headless=headless)
@@ -1314,6 +1335,8 @@ async def scrape_todas(
                 run_errors.append({"error": mensaje})
         urls_filtradas = []
         for url in urls_base:
+            if solo_visibles and _comp_id_y_slug(url)[1] not in slugs_configurados:
+                continue
             if filtro_comp:
                 slug_decoded = unquote(url.rstrip("/").split("/")[-1]).lower()
                 filtro_norm = filtro_comp.lower().replace(" ", "-")
@@ -1338,7 +1361,7 @@ async def scrape_todas(
                 tp, comp_carpeta, gs, gsk = await scrape_una_competicion(
                     page, url, filtro_cat, solo_grupos_club=descubierta and (almacen is None or espejo_competicion is not None),
                     errores_grupo=run_errors, almacen=almacen, espejo=espejo_competicion,
-                    grupos_verificados=grupos_verificados,
+                    grupos_verificados=grupos_verificados, solo_visibles=solo_visibles,
                 )
                 gran_total_partidos += tp
                 total_groups_scraped += gs
@@ -1380,16 +1403,22 @@ async def scrape_todas(
         # cualquier fallo parcial tanto en scraper_runs como en el workflow.
         if almacen is not None and not gran_total_partidos:
             run_errors.append({"error": f"No se verificó ningún partido de {SEASON} en la pasada provincial."})
-        if almacen is not None and (fallo_navegador.is_set() or page.is_closed() or not browser.is_connected()):
+        if almacen is not None and not navegador_disponible():
             recorrido_fiable = False
             run_errors.append({"error": "La navegación provincial se interrumpió."})
-        provincial_completa = almacen is not None and not run_errors
+        provincial_completa = almacen is not None and not run_errors and not solo_visibles
         if run_errors or (espejo and espejo.errores):
             run_status = "failed"
 
     except Exception as e:
         if isinstance(e, FuenteRestringida):
             registrar_restriccion(e.retry_after, diagnostico=e.diagnostico)
+            # El siguiente filtro puede recibir un 403 dentro de la primera competición.
+            # Sólo cuentan los grupos guardados íntegros antes de esa petición.
+            if (almacen is not None and grupos_verificados and recorrido_fiable
+                    and (solo_visibles or not run_errors)
+                    and navegador_disponible()):
+                indicar_salida("provincial_interrumpida")
         logger.error(f"❌ Error crítico: {e}", exc_info=True)
         run_errors.append({"error": str(e)})
         run_status = "failed"
@@ -1413,7 +1442,11 @@ async def scrape_todas(
                 await pw.stop()
 
     if almacen is not None and recorrido_fiable and grupos_verificados:
-        indicar_salida("provincial_recorrida")
+        if solo_visibles:
+            indicar_salida("provincial_visibles")
+            logger.info("Lectura limitada sin enviar formularios: %d grupos verificados.", len(grupos_verificados))
+        else:
+            indicar_salida("provincial_recorrida")
     if provincial_completa:
         indicar_salida("provincial_completa")
     if run_errors:

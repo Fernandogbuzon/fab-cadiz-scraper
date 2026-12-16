@@ -57,7 +57,10 @@ def leer_ficha_club(url, club, *, conservar_nodos=False, otros_equipos=None):
             and not forma.query and not forma.fragment):
         raise ValueError(f"URL de ficha FAB no válida: {url}")
     try:
-        with build_opener(SinRedirecciones()).open(url, timeout=30) as respuesta:
+        lector = build_opener(SinRedirecciones())
+        # Identificar la consulta pública sin cookies, credenciales de CLUB ni reintentos.
+        lector.addheaders = [("User-Agent", "ADESA80-Resultados/1.0 (+https://adesa80.com/resultados/cadiz)")]
+        with lector.open(url, timeout=30) as respuesta:
             comprobar_respuesta(respuesta, url)
             pagina = respuesta.read().decode(respuesta.headers.get_content_charset() or "utf-8")
     except HTTPError as error:
@@ -68,14 +71,13 @@ def leer_ficha_club(url, club, *, conservar_nodos=False, otros_equipos=None):
                               url_ficha=url, respuesta=respuesta)
 
 
-def estados_fila(fila, *, incluir_clases=False):
+def estados_fila(fila):
     elementos = fila.xpath('descendant-or-self::*/@data-estado | descendant-or-self::*/@aria-label | '
                            'descendant-or-self::*/@title | descendant-or-self::*[contains(concat(" ",normalize-space(@class)," ")," estado ")]')
-    if incluir_clases:
-        for nodo in fila.xpath('descendant-or-self::*[@class]'):
-            elementos.extend(nodo.classes)
-            if {"estado-partido", "estado_partido"}.intersection(nodo.classes):
-                elementos.append(nodo.text_content())
+    for nodo in fila.xpath('descendant-or-self::*[@class]'):
+        elementos.extend(nodo.classes)
+        if {"estado-partido", "estado_partido"}.intersection(nodo.classes):
+            elementos.append(nodo.text_content())
     return {(e if isinstance(e, str) else e.text_content()).strip().casefold() for e in elementos}
 
 
@@ -142,7 +144,7 @@ def extraer_ficha_club(pagina, club, *, copia_manual=False, conservar_nodos=Fals
                             raise ValueError("El marcador no es del club.")
                         if otras_filas is None:
                             continue
-                    estados = estados_fila(fila, incluir_clases=not del_club)
+                    estados = estados_fila(fila)
                     if completos and sin_resultado_definitivo(estados):
                         if copia_manual:
                             raise ValueError("La copia incluye un marcador con un estado no definitivo.")
@@ -471,7 +473,8 @@ async def main(comprobar=False):
                     carpeta_d1 = Path(os.environ["RUNNER_TEMP"]) / "fab-d1-confirmados"
                 else:
                     print("La entrega automática a D1 necesita el directorio temporal de Actions.")
-            errores = await recuperar(partidos, config, leer, api_club, solo_ficha=ritmo in ("rapido", "reanudar"),
+            solo_ficha = ritmo in ("rapido", "reanudar") or os.environ.get("FAB_SOLO_VISIBLES") == "1"
+            errores = await recuperar(partidos, config, leer, api_club, solo_ficha=solo_ficha,
                                       agenda=None if rapido else agenda, carpeta_d1=carpeta_d1, recibos_web=recibos_web,
                                       partidos_ficha=partidos_ficha)
             for error in errores:

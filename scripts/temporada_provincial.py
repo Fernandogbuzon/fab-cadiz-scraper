@@ -216,7 +216,8 @@ class AlmacenTemporada:
             raise ValueError("No hay partidos con los que verificar la temporada del grupo.")
         return filas
 
-    def guardar_grupo(self, partidos, categoria, grupo, fase, competicion, url, *, archivo=False, url_documento=None):
+    def guardar_grupo(self, partidos, categoria, grupo, fase, competicion, url, *, archivo=False, url_documento=None,
+                      exigir_completo=False):
         self.incidencias = []
         url = url_oficial(url, "delegacion-competicion")
         fuente = url
@@ -253,6 +254,8 @@ class AlmacenTemporada:
                 ausentes = len(por_identidad.keys() - filas.keys())
                 if ausentes:
                     self.incidencias.append(f"El calendario leído omite {ausentes} de los partidos guardados.")
+                if exigir_completo and filas.keys() - por_identidad.keys() and g is not None:
+                    self.incidencias.append("El calendario contiene cruces que no figuran en la copia.")
             # Una fila con la misma fecha y equipos pero con otra jornada necesita revisión.
             por_fecha = {(p["fecha_iso"], p["equipo_local"], p["equipo_visitante"]): p["id"]
                          for p in existentes if p["fecha_iso"]}
@@ -304,4 +307,7 @@ class AlmacenTemporada:
                     self.db.execute("""UPDATE encuentros SET jornada=?,fecha=?,hora=?,pabellon=?,
                         fecha_iso=?,origen_horario='fab' WHERE id=?""", (*horario, dia, anterior["id"]))
                     cambios = True
+            if exigir_completo and self.incidencias:
+                # Salir de la transacción con una excepción revierte únicamente este grupo.
+                raise ValueError(" / ".join(self.incidencias))
             return cambios

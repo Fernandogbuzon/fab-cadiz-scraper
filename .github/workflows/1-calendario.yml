@@ -39,6 +39,7 @@ jobs:
     env:
       TZ: Europe/Madrid
       FAB_PAUSA_ARCHIVO: .fab-pausa.json
+      FAB_SOLO_VISIBLES: ${{ vars.FAB_FORMULARIOS_AUTORIZADOS == '1' && '0' || '1' }}
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
       DESTINO_CALENDARIO: ${{ inputs.destino || vars.FAB_CALENDARIO_DESTINO || 'automatico' }}
 
@@ -158,6 +159,7 @@ jobs:
             python scraper_competicion.py --temporada-sqlite "$RUNNER_TEMP/temporada.sqlite"
 
       - name: Conservar la pausa solicitada por la FAB
+        id: guardar_pausa
         if: always() && env.FAB_PAUSA_NUEVA == 'true'
         uses: ./.github/actions/pausa-fab
         with:
@@ -169,6 +171,7 @@ jobs:
           !cancelled() && (steps.scraping.outputs.con_espejo == 'true' || steps.provincial.outcome == 'success' || steps.provincial.outcome == 'failure')
         env:
           COMPLETA: ${{ steps.provincial.outputs.provincial_completa == 'true' || steps.scraping.outputs.provincial_completa == 'true' }}
+          VISIBLES: ${{ steps.provincial.outputs.provincial_visibles == 'true' || steps.scraping.outputs.provincial_visibles == 'true' }}
         run: |
           if [[ -f "$RUNNER_TEMP/base-anterior.sha256" ]] && sha256sum --status -c "$RUNNER_TEMP/base-anterior.sha256"; then
             echo 'La captura provincial conserva su contenido anterior.' >> "$GITHUB_STEP_SUMMARY"
@@ -181,7 +184,11 @@ jobs:
             if [[ "$filas" != 0 ]]; then
               python "$GITHUB_WORKSPACE/scripts/exportar_resultados_temporada.py" temporada.sqlite resultados.csv
               echo 'con_partidos=true' >> "$GITHUB_OUTPUT"
-              if [[ "$COMPLETA" == true ]]; then echo 'estado=success' >> "$GITHUB_OUTPUT"; else echo 'estado=failure' >> "$GITHUB_OUTPUT"; fi
+              estado=failure
+              if [[ "$COMPLETA" == true ]]; then estado=success
+              elif [[ "$VISIBLES" == true ]]; then estado=visible
+              fi
+              echo "estado=$estado" >> "$GITHUB_OUTPUT"
             fi
           fi
 
@@ -199,19 +206,35 @@ jobs:
       - name: Preparar la edición provincial o los marcadores verificados de una pasada parcial
         id: preparar_web
         if: >-
-          !cancelled() && github.ref == 'refs/heads/main' && env.FAB_PAUSA_NUEVA != 'true' &&
-          steps.pausa.outputs.permitido == 'true' && steps.exportar.outputs.con_partidos == 'true' &&
-          (steps.exportar.outputs.estado == 'success' || (steps.semilla.outputs.arbol != 'nuevo' &&
-          (steps.provincial.outputs.provincial_recorrida == 'true' || steps.scraping.outputs.provincial_recorrida == 'true')))
+          !cancelled() && github.ref == 'refs/heads/main' && steps.pausa.outputs.permitido == 'true' &&
+          steps.semilla.outcome == 'success' && steps.exportar.outputs.con_partidos == 'true' &&
+          (env.FAB_PAUSA_NUEVA != 'true' || steps.guardar_pausa.outcome == 'success') &&
+          (steps.exportar.outputs.estado == 'success' ||
+          (steps.semilla.outputs.arbol != '' && steps.semilla.outputs.arbol != 'nuevo'))
         env:
           TEMPORADA: ${{ steps.semilla.outputs.temporada }}
           ESTADO: ${{ steps.exportar.outputs.estado }}
+          RECORRIDA: ${{ steps.provincial.outputs.provincial_recorrida == 'true' || steps.scraping.outputs.provincial_recorrida == 'true' }}
+          INTERRUMPIDA: >-
+            ${{ (steps.provincial.outcome == 'failure' && steps.provincial.outputs.provincial_interrumpida == 'true') ||
+                (steps.scraping.outcome == 'failure' && steps.scraping.outputs.provincial_interrumpida == 'true') }}
         run: |
-          if [[ "$ESTADO" == success ]]; then
+          if [[ "${FAB_PAUSA_NUEVA:-}" == true ]]; then
+            [[ "$ESTADO" == failure && "$INTERRUMPIDA" == true && "$RECORRIDA" != true ]] || exit 0
+            modalidad=publicar-verificados
+            echo 'La FAB interrumpió la lectura. Se cotejan sólo las actas de grupos verificados antes de la pausa.' >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$INTERRUMPIDA" == true ]]; then
+            exit 0
+          elif [[ "$ESTADO" == visible && "$FAB_SOLO_VISIBLES" == 1 ]]; then
+            modalidad=publicar-verificados
+            echo 'Sólo se cotejan las actas de los grupos iniciales, sin cambiar filtros.' >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$ESTADO" == success ]]; then
             modalidad=publicar
-          else
+          elif [[ "$ESTADO" == failure && "$RECORRIDA" == true ]]; then
             modalidad=publicar-confirmados
             echo 'Cobertura provincial parcial. Se cotejan sólo los marcadores definitivos de partidos ya publicados.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            exit 0
           fi
           python scripts/publicar_temporada_web.py "$modalidad" --datos datos-publicados --temporada "$TEMPORADA" --base "$RUNNER_TEMP/temporada.sqlite"
           cambios=$(git -C datos-publicados status --porcelain -- "temporadas/$TEMPORADA")
@@ -245,6 +268,8 @@ jobs:
           echo "**Estado:** ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
           if [[ "$HABILITADO" != true ]]; then
             echo 'Se omitió la consulta a la FAB. Comprueba el registro de la pausa.' >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$FAB_SOLO_VISIBLES" == 1 ]]; then
+            echo 'Cobertura parcial. Sólo los calendarios iniciales de las competiciones configuradas, sin enviar formularios.' >> "$GITHUB_STEP_SUMMARY"
           else
             echo "Pasada de CENTRAL: $CENTRAL. Captura provincial en SQLite: $PROVINCIAL." >> "$GITHUB_STEP_SUMMARY"
           fi
