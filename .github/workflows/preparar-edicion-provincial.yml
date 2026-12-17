@@ -81,10 +81,37 @@ jobs:
           artifact-ids: ${{ inputs.ficha }}
           path: ${{ runner.temp }}/ficha
           merge-multiple: true
+      - name: Recuperar la última ficha válida de otro turno de la temporada
+        id: previa
+        if: inputs.ficha != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: .ficha-anterior.json
+          key: ficha-cadiz-v1-${{ steps.configuracion.outputs.temporada }}-${{ github.run_id }}
+          restore-keys: ficha-cadiz-v1-${{ steps.configuracion.outputs.temporada }}-
       - name: Cotejar los marcadores de la ficha con los partidos de la edición
         id: aplicar_ficha
         if: inputs.ficha != ''
-        run: python3 scripts/aplicar_ficha_provincial.py --datos datos-publicados --archivo "$RUNNER_TEMP/ficha/ficha-provincial.json"
+        env:
+          OTRA_LECTURA: ${{ steps.previa.outcome == 'success' && steps.previa.outputs.cache-hit == 'false' }}
+        run: |
+          args=()
+          if [[ "$OTRA_LECTURA" == true && -s .ficha-anterior.json ]]; then
+            args=(--anterior .ficha-anterior.json)
+          fi
+          python3 scripts/aplicar_ficha_provincial.py --datos datos-publicados --archivo "$RUNNER_TEMP/ficha/ficha-provincial.json" "${args[@]}"
+      - name: Conservar la ficha validada para el siguiente turno
+        if: steps.aplicar_ficha.outcome == 'success' && steps.previa.outputs.cache-hit != 'true'
+        id: conservar
+        run: cp "$RUNNER_TEMP/ficha/ficha-provincial.json" .ficha-anterior.json
+      - name: Guardar una única observación por ejecución
+        if: steps.conservar.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ficha-anterior.json
+          key: ficha-cadiz-v1-${{ steps.configuracion.outputs.temporada }}-${{ github.run_id }}
       - name: Seleccionar la edición validada
         id: cambios
         if: >-

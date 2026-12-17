@@ -60,9 +60,17 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
+          cache-dependency-path: .github/workflows/3-marcadores-club.yml
       - name: Preparar los lectores de la FAB
         if: steps.comprobar.outputs.pendientes == 'true'
-        run: python -m pip install 'playwright>=1.40.0' 'lxml>=5'
+        env:
+          RITMO: ${{ steps.comprobar.outputs.ritmo }}
+        run: |
+          paquetes=('lxml>=5')
+          if [[ "$FAB_SOLO_VISIBLES" == 0 && "$RITMO" == general ]]; then
+            paquetes+=('playwright>=1.40.0')
+          fi
+          python -m pip install "${paquetes[@]}"
       - name: Confirmar marcadores desde la FAB
         id: confirmar
         if: steps.comprobar.outputs.pendientes == 'true'

@@ -1,4 +1,5 @@
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from email.message import Message
 from io import BytesIO, StringIO
 import json
@@ -46,6 +47,60 @@ HTML_FICHA = """
 
 
 class Recuperacion(unittest.IsolatedAsyncioTestCase):
+    async def diagnosticar(self, documento, **cambios):
+        candidato = dict(PARTIDO, id="7befc6f3-2f0a-44c9-986b-328ba869982d")
+        candidato.update(cambios)
+        recibos, lote = [], []
+        fuente, guardar = AsyncMock(), Mock()
+        grupos = club.extraer_ficha_club(documento, CONFIG["team_name"])
+        with (redirect_stdout(StringIO()) as registro, patch.object(club, "leer_ficha_club", return_value=grupos),
+              patch.object(club, "utc_now", return_value=datetime(2026, 12, 17, tzinfo=timezone.utc))):
+            errores = await club.recuperar([candidato], dict(CONFIG, club_results_url=FICHA), fuente, guardar,
+                                           solo_ficha=True, recibos_web=recibos, partidos_ficha=lote)
+        self.assertFalse(errores)
+        self.assertEqual((recibos, lote), ([], []))
+        fuente.assert_not_awaited()
+        guardar.assert_not_called()
+        self.assertNotRegex(registro.getvalue(), r"ADESA|UBJerez|privado|<|::warning")
+        linea, = [l for l in registro.getvalue().splitlines() if l.startswith("PENDIENTE_FICHA ")]
+        return json.loads(linea.split(" ", 1)[1])
+
+    async def test_cambio_de_fecha_solo_deja_propuesta_para_cotejo(self):
+        cambio = HTML_FICHA.replace("29/11/2026<br>", "30/11/2026<br>")
+        self.assertEqual(await self.diagnosticar(cambio), {
+            "id": "7befc6f3-2f0a-44c9-986b-328ba869982d", "motivo": "fecha_distinta",
+            "fecha_club": "2026-11-29", "fecha_fab": "2026-11-30", "propuesta_para_cotejo": [56, 54],
+        })
+        for documento in (
+            cambio.replace("fila_color_tabla", "estado-en-juego"), cambio.replace(">54<", "><"),
+            cambio.replace("30/11/2026", "18/12/2026"), cambio.replace("30/11/2026", "30/11/2025"),
+            cambio.replace(">56<", ">0<").replace(">54<", ">0<"),
+        ):
+            propuesta = await self.diagnosticar(documento)
+            self.assertEqual(propuesta["motivo"], "fecha_distinta")
+            self.assertNotIn("propuesta_para_cotejo", propuesta)
+        invalido = await self.diagnosticar(cambio, id="<privado>\n::warning::token")
+        self.assertEqual(invalido["id"], "omitido")
+        self.assertNotIn("propuesta_para_cotejo", invalido)
+
+    async def test_pendientes_sin_tanteos_inferidos_ni_identidades_de_otros_equipos(self):
+        fila = HTML_FICHA.split("<tbody>")[1].split("</tbody>")[0]
+        for documento, motivo in (
+            (HTML_FICHA.replace("GRUPO B", "GRUPO C"), "grupo_ausente"),
+            (HTML_FICHA.replace("29/11/2026<br>", "31/11/2026<br>"), "sin_fecha_fab"),
+            (HTML_FICHA.replace(">54<", "><"), "tanteo_parcial"),
+            (HTML_FICHA.replace(">56<", "><").replace(">54<", "><"), "sin_marcador"),
+            (HTML_FICHA.replace(">56<", ">0<").replace(">54<", ">0<"), "cero_sin_cierre"),
+            (HTML_FICHA.replace("UBJerez BLANCO", "privado@example.org"), "rival_distinto"),
+            (HTML_FICHA.replace("UBJerez BLANCO", "ADESA 80").replace("<td>ADESA 80", "<td>UBJerez BLANCO", 1),
+             "localia_invertida"),
+            (HTML_FICHA.replace("Jornada 5", "Jornada 4").replace("29/11/2026", "28/11/2026"), "jornada_ausente"),
+            (HTML_FICHA.replace(fila, fila * 2).replace("29/11/2026", "28/11/2026"), "jornada_ambigua"),
+        ):
+            with self.subTest(motivo=motivo):
+                registro = await self.diagnosticar(documento)
+                self.assertEqual(registro, {"id": "7befc6f3-2f0a-44c9-986b-328ba869982d", "motivo": motivo})
+
     async def con_ficha(self, partidos, documento=HTML_FICHA, filas=(), guardar=None):
         fuente = AsyncMock(side_effect=filas)
         guardar = guardar or Mock(return_value={"guardados": 1})

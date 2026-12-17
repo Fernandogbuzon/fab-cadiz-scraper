@@ -29,6 +29,11 @@ concurrency:
 
 jobs:
   actualizar-calendario:
+    # La página inicial del calendario también ha provocado verificaciones 403.
+    # Evitar que sus turnos programados interrumpan la ficha que sí funciona.
+    if: >-
+      github.event_name == 'workflow_dispatch' || vars.FAB_CALENDARIO_AUTOMATICO == '1' ||
+      vars.FAB_FORMULARIOS_AUTORIZADOS == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:

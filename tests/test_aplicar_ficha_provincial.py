@@ -100,6 +100,62 @@ class FichaProvincialTest(unittest.TestCase):
                 )
                 self.assertEqual(antes, self.leer())
 
+    def _sembrar_fecha_provisional(self):
+        with closing(sqlite3.connect(self.base)) as db, db:
+            db.execute("DELETE FROM encuentros WHERE local != 'CB Jerez'")
+            db.execute("UPDATE encuentros SET hora='', origen_horario='central'")
+
+    def test_reprogramacion_solo_con_dos_fichas_identicas_sin_borrar_un_cierre(self):
+        self._sembrar_fecha_provisional()
+        observada = fila(fecha="04/10/2024")
+        nueva = lote(observada)
+        for previa in (None, lote(fila()), lote(dict(observada, marcador_visitante=13)),
+                       lote(observada, observada), lote(observada, dict(observada, local="Otro"))):
+            self.assertEqual(aplicar(self.base, nueva, CONFIG, ahora=AHORA, anterior=previa), (0, 0, 1))
+        self.assertEqual(self.leer()[0][1:5], ("06/10/2024", "", None, None))
+        self.assertEqual(aplicar(self.base, nueva, CONFIG, ahora=AHORA, anterior=lote(observada)), (1, 0, 0))
+        guardado = self.leer()
+        self.assertEqual(guardado[0][1:5], ("04/10/2024", "", 60, 58))
+        self.assertEqual(aplicar(self.base, nueva, CONFIG, ahora=AHORA, anterior=nueva), (0, 0, 0))
+        conflicto = lote(fila(marcador_local=65))
+        self.assertEqual(aplicar(self.base, conflicto, CONFIG, ahora=AHORA, anterior=conflicto), (0, 1, 0))
+        self.assertEqual(self.leer(), guardado)
+
+    def test_rechaza_reprogramaciones_ambiguas_o_sin_margen_de_cierre(self):
+        self._sembrar_fecha_provisional()
+        for observada in (fila(fecha="07/10/2024"), fila(fecha="08/10/2024"), fila(fecha="26/09/2024"),
+                          fila(fecha="05/10/2024", jornada="Jornada 2"),
+                          fila(fecha="05/10/2024", local="CB Puerto Real", visitante="CB Jerez")):
+            datos = lote(observada)
+            self.assertEqual(aplicar(self.base, datos, CONFIG, ahora=AHORA, anterior=datos), (0, 0, 1))
+        datos = lote(fila(fecha="05/10/2024"))
+        for cambio in ("hora='11:00'", "hora='', origen_horario='fab'", "estado='suspendido', origen_horario='central'"):
+            with closing(sqlite3.connect(self.base)) as db, db:
+                db.execute("UPDATE encuentros SET " + cambio)
+            self.assertEqual(aplicar(self.base, datos, CONFIG, ahora=AHORA, anterior=datos), (0, 0, 1))
+
+    def test_no_rectifica_si_ya_hay_otro_partido_de_un_equipo_ese_dia(self):
+        with closing(sqlite3.connect(self.base)) as db, db:
+            db.execute("UPDATE encuentros SET hora='', origen_horario='central' WHERE local='Club Tres'")
+        datos = lote(fila("Club Tres", fecha="06/10/2024"))
+        self.assertEqual(aplicar(self.base, datos, CONFIG, ahora=AHORA, anterior=datos), (0, 0, 1))
+
+    def test_cache_ausente_invalida_o_misma_ruta_no_avala_cambiar_fecha(self):
+        with closing(sqlite3.connect(self.base)) as db, db:
+            db.execute("UPDATE encuentros SET hora='', origen_horario='central' WHERE local='CB Jerez'")
+        aplicar(self.base, lote(fila("Club Dos")), CONFIG, ahora=AHORA)
+        datos = self.raiz / "datos"
+        publicar(datos, self.base, TEMPORADA)
+        actual = self.raiz / "ficha.json"
+        previa = self.raiz / "previa.json"
+        actual.write_text(json.dumps(lote(fila(fecha="05/10/2024"))))
+        for ruta in (None, previa, actual):
+            self.assertEqual(preparar_edicion(datos, actual, CONFIG, anterior=ruta), (0, 0, 1))
+        previa.write_text("{}")
+        self.assertEqual(preparar_edicion(datos, actual, CONFIG, anterior=previa), (0, 0, 1))
+        actual.write_text(json.dumps(lote(fila())))
+        self.assertEqual(preparar_edicion(datos, actual, CONFIG, anterior=previa), (1, 0, 0))
+
     def test_cierre_explicito_y_marcadores_del_club_aislados(self):
         cero = fila(marcador_local=0, marcador_visitante=0)
         antes = self.leer()
