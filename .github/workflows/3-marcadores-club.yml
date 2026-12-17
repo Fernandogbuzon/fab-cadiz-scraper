@@ -81,6 +81,7 @@ jobs:
           FAB_MARCADORES_TOKEN: ${{ secrets.FAB_MARCADORES_TOKEN }}
           FAB_D1_MARCADORES: ${{ vars.FAB_D1_MARCADORES }}
           FAB_RECIBOS_PROVINCIA: ${{ runner.temp }}/recibos-club.json
+          FAB_CITAS_FICHA: ${{ runner.temp }}/citas-ficha.json
           FAB_FICHA_PROVINCIAL: ${{ runner.temp }}/ficha-provincial.json
         run: python marcadores_club.py
       - name: Compartir la nueva pausa de acceso a la FAB
@@ -138,6 +139,17 @@ jobs:
           name: recibos-club-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/recibos-club.json
           if-no-files-found: error
+          retention-days: 7
+      - name: Conservar horarios de ADESA para cotejo durante siete días
+        if: >-
+          github.ref == 'refs/heads/main' && steps.pausa.outputs.permitido == 'true' &&
+          env.FAB_PAUSA_NUEVA != 'true' && steps.confirmar.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: citas-ficha-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/citas-ficha.json
+          if-no-files-found: ignore
           retention-days: 7
       - name: Conservar los marcadores de otros clubes de la ficha consultada
         id: subir_ficha

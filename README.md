@@ -197,6 +197,16 @@ para todos. Un horario deja de activar turnos cuando ya no quedan pendientes
 con ese inicio. CLUB admite publicar desde las dos horas, o al día siguiente
 si falta la hora. Los encuentros antiguos y sin hora siguen en la pasada general.
 
+Cuando el turno 3 ya ha leído la ficha, conserva durante siete días el
+artefacto `citas-ficha` para cotejar los partidos de las dos semanas
+anteriores y siguientes. La huella SHA-256 se calcula con la temporada,
+competición, categoría, fase, grupo, jornada completa y equipos en orden
+local y visitante. La fecha, la hora y el marcador observado se guardan
+por separado cuando proceden. Se excluyen jornadas ambiguas y los
+marcadores parciales. El artefacto carece de HTML, nombres y credenciales.
+Se usa para comprobar cambios. La publicación de ADESA sigue requiriendo
+la confirmación de CLUB.
+
 La [ficha oficial de ADESA 80](https://www.andaluzabaloncesto.org/cadiz/resultados-club-196/adesa-80)
 reúne los calendarios del club en una sola página. Con los formularios habilitados, si un partido sigue sin
 marcador confirmado o la ficha sufre un fallo técnico, la pasada general consulta el calendario
