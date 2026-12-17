@@ -157,6 +157,8 @@ def extraer_ficha_club(pagina, club, *, copia_manual=False, conservar_nodos=Fals
                     if not del_club:
                         otras_filas.append(partido)
                         continue
+                    if not completos and any(t not in ("", "-") for t in (ml, mv)):
+                        partido["tanteo_parcial"] = True
                     if conservar_nodos and completos:
                         partido["fila_html"] = fila
                     filas.append(partido)
@@ -246,6 +248,62 @@ def turno_actual():
     return ahora.date().toordinal() * 4 + sum(ahora.hour >= hora for hora in (9, 13, 17, 21)) - 1
 
 
+def id_registro(partido):
+    valor = partido.get("id")
+    if isinstance(valor, str) and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", valor, re.I):
+        return valor.lower()
+    return "omitido"
+
+
+def diagnostico_pendiente(candidato, filas, candidatos):
+    """Explica sólo la ficha ya leída. Una posible reprogramación no es un recibo de CLUB."""
+    registro = {"id": id_registro(candidato)}
+    if filas is None:
+        return dict(registro, motivo="grupo_ausente")
+    fecha, local, visitante = clave_partido(candidato)
+    exactas = [f for f in filas if clave_partido(f) == (fecha, local, visitante)]
+    if exactas:
+        fila = exactas[0]
+        motivo = "tanteo_parcial" if fila.get("tanteo_parcial") else "sin_marcador"
+        if fila.get("marcador_local") == fila.get("marcador_visitante") == 0:
+            motivo = "cero_sin_cierre"
+        return dict(registro, motivo=motivo)
+
+    # Para proponer una fecha se exige jornada reconocible en ambos lados,
+    # además de un único cruce en el grupo de la ficha y en CLUB.
+    def numero(f):
+        etiqueta = re.fullmatch(r"jornada\s+([0-9]{1,3})(?:\s*[-–]\s*[0-9]{1,2}/[0-9]{1,2}/[0-9]{4})?",
+                                 (f.get("jornada") or "").strip(), re.I)
+        return int(etiqueta[1]) if etiqueta else None
+
+    ronda = numero(candidato)
+    if ronda is None:
+        return dict(registro, motivo="sin_jornada")
+    jornada = [f for f in filas if numero(f) == ronda]
+    if not jornada:
+        return dict(registro, motivo="jornada_ausente")
+    if len(jornada) != 1 or sum(numero(f) == ronda for f in candidatos) != 1:
+        return dict(registro, motivo="jornada_ambigua")
+    fila = jornada[0]
+    nueva, local_fab, visitante_fab = clave_partido(fila)
+    if (local_fab, visitante_fab) == (visitante, local):
+        return dict(registro, motivo="localia_invertida")
+    if (local_fab, visitante_fab) != (local, visitante):
+        return dict(registro, motivo="rival_distinto" if local == local_fab or visitante == visitante_fab else "cruce_distinto")
+    if not nueva:
+        return dict(registro, motivo="sin_fecha_fab")
+    registro.update(motivo="fecha_distinta", fecha_club=fecha, fecha_fab=nueva)
+    temporada = re.fullmatch(r"([0-9]{4})-([0-9]{4})", candidato.get("temporada") or "")
+    hoy = utc_now().astimezone(MADRID).date().isoformat()
+    if (registro["id"] != "omitido" and temporada and temporada[1] + "-07-01" <= nueva < temporada[2] + "-07-01"
+            and (nueva < hoy or (nueva == hoy and fila.get("finalizado_explicito") is True))
+            and sum(clave_partido(f) == (nueva, local, visitante) for f in filas) == 1
+            and not any(clave_partido(f) == (nueva, local, visitante) for f in candidatos)
+            and marcador_confirmado(fila)):
+        registro["propuesta_para_cotejo"] = [fila["marcador_local"], fila["marcador_visitante"]]
+    return registro
+
+
 def entregar_coincidencias(candidatos, filas, fuente, publicar, errores, *, confirmados_ficha=None, recibos_web=None):
     guardados = 0
     sin_confirmar = []
@@ -254,24 +312,25 @@ def entregar_coincidencias(candidatos, filas, fuente, publicar, errores, *, conf
         por_partido[clave_partido(fila)].append(fila)
     repeticiones = Counter(map(clave_partido, candidatos))
     for candidato in candidatos:
+        identificador = id_registro(candidato)
         clave = clave_partido(candidato)
         coincidencias = por_partido.get(clave, [])
         if not all(clave) or repeticiones[clave] > 1 or len(coincidencias) > 1:
-            errores.append(f"Identidad ambigua o incompleta para {candidato['id']}")
+            errores.append(f"Identidad ambigua o incompleta para {identificador}")
             continue
         if not coincidencias:
             sin_confirmar.append(candidato)
             continue
         fila = coincidencias[0]
         if not jornada_compatible(candidato, fila):
-            errores.append(f"Jornada diferente para {candidato['id']}")
+            errores.append(f"Jornada diferente para {identificador}")
             continue
         local, visitante = fila["marcador_local"], fila["marcador_visitante"]
         if not fila["es_resultado"] or not all(type(v) is int and 0 <= v <= 999 for v in (local, visitante)):
             sin_confirmar.append(candidato)
             continue
         if local == visitante == 0 and not fila.get("finalizado_explicito"):
-            print(f"{candidato['id']}: 0–0 sin cierre acreditado en la fila de la FAB")
+            print(f"{identificador}: 0–0 sin cierre acreditado en la fila de la FAB")
             sin_confirmar.append(candidato)
             continue
         resultado = {k: candidato[k] for k in ("id", "group_id", "fecha", "local", "visitante")}
@@ -286,9 +345,9 @@ def entregar_coincidencias(candidatos, filas, fuente, publicar, errores, *, conf
                 # La web acepta el mismo recibo que CLUB y coteja también la jornada de su edición vigente.
                 recibos_web.append(dict(resultado, jornada=candidato.get("jornada"), jornada_fab=fila.get("jornada"),
                                         finalizado_explicito=fila.get("finalizado_explicito") is True))
-            print(f"{candidato['id']}: confirmado {local}–{visitante} en {fuente}")
+            print(f"{identificador}: confirmado {local}–{visitante} en {fuente}")
         except Exception as error:
-            errores.append(f"Error al entregar {candidato['id']}: {error}")
+            errores.append(f"Error al entregar {identificador}: {error}")
     return guardados, sin_confirmar
 
 
@@ -307,7 +366,7 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=
         competicion = urls.get(slugify(p["competicion"]), [])
         if (len(competicion) != 1 or p["temporada"] != config["season"]
                 or not any(es_equipo_del_club(p[lado], config["team_name"]) for lado in ("local", "visitante"))):
-            errores.append(f"Partido {p['id']} sin correspondencia con el club y la competición configurados")
+            errores.append(f"Partido {id_registro(p)} sin correspondencia con el club y la competición configurados")
             continue
         grupos[competicion[0], p["categoria"], p["fase"], p["grupo"]].append(p)
 
@@ -341,8 +400,13 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=
             ruta = urlsplit(url).path.split("/")
             referencia = (ruta[-2].removeprefix("delegacion-competicion-"), slugify(unquote(ruta[-1])),
                           slugify(categoria), slugify(fase), slugify(grupo))
-            entregados, candidatos = entregar_coincidencias(candidatos, por_grupo.get(referencia, []), ficha, publicar,
+            filas = por_grupo.get(referencia)
+            entregados, candidatos = entregar_coincidencias(candidatos, filas or [], ficha, publicar,
                                                            errores, confirmados_ficha=confirmados_ficha, recibos_web=recibos_web)
+            if por_grupo:
+                for candidato in candidatos:
+                    registro = diagnostico_pendiente(candidato, filas, grupos[contexto])
+                    print("PENDIENTE_FICHA", json.dumps(registro, sort_keys=True))
             guardados += entregados
         if candidatos and not solo_ficha:
             pendientes[contexto] = candidatos
@@ -381,7 +445,7 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=
                                                            recibos_web=recibos_web)
         guardados += entregados
         for candidato in sin_confirmar:
-            print(f"{candidato['id']}: sin marcador confirmado en el grupo consultado")
+            print(f"{id_registro(candidato)}: sin marcador confirmado en el grupo consultado")
     print(f"{len(partidos)} candidatos de CLUB, {guardados} marcadores entregados")
     return errores
 

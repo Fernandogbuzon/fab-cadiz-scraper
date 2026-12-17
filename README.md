@@ -8,19 +8,23 @@ los clubes.
 
 ### Cobertura automática mientras la FAB solicita verificación
 
-Por defecto, los tres trabajos de GitHub Actions usan `FAB_SOLO_VISIBLES=1`.
-El calendario abre el índice de Cádiz y lee sólo el grupo que ya aparece en
-cada competición configurada. Comprueba los filtros antes y después de leer
-la tabla. El detector cuenta candidatos en la copia SQLite sin consultar
-CENTRAL ni abrir un navegador. El recuperador de ADESA usa una sola ficha
-pública por turno con candidatos. Si se deniega el acceso, se conserva la
-pausa compartida. Un recuento local o una pausa no acreditan una actualización.
+La lectura automática se concentra en **3. Marcadores pendientes de ADESA**.
+Usa una sola ficha pública por turno con candidatos. Si la FAB deniega el
+acceso se mantiene la pausa compartida. Los turnos rápidos usan la agenda
+del club. Un turno sin partidos elegibles termina sin consultar la ficha.
 
-La cobertura es parcial. Los grupos que necesitan cambiar los filtros y no
-figuran en la ficha de ADESA quedan pendientes. Una vez autorizado el uso
-de los formularios por la Federación, se puede reactivar el recorrido de
-categorías, fases y grupos descrito más abajo estableciendo la variable del
-repositorio `FAB_FORMULARIOS_AUTORIZADOS` a `1`. Se mantienen todas las pausas.
+También se ha observado una verificación HTTP 403 al abrir la primera página
+del calendario, antes de cambiar filtros. Para proteger los turnos de ADESA,
+**1. Calendario** y **2. Resultados** omiten sus trabajos programados por
+defecto. La ejecución manual de 2 sólo cuenta candidatos en SQLite en este
+modo. La ejecución manual de 1 respeta la pausa y lee sólo los grupos que
+ya aparecen al abrir cada competición configurada.
+
+La cobertura se limita a la ficha de ADESA y sus grupos. Cuando la Federación
+permita el calendario, `FAB_CALENDARIO_AUTOMATICO=1` reactiva las dos pasadas
+diarias sin formularios. Para el recorrido completo autorizado, la variable
+de repositorio `FAB_FORMULARIOS_AUTORIZADOS=1` reactiva ambos trabajos y los
+filtros. En todos los casos se respetan las pausas de la FAB.
 
 ### Publicación y conservación de actas
 
@@ -54,6 +58,24 @@ partidos pendientes de la edición provincial. Esto aprovecha la consulta ya
 realizada. Si la FAB deniega el acceso en ese turno, se descarta ese lote de la
 ficha. Las publicaciones comprueban la edición anterior y conservan cualquier
 acta que ya tuviera tanteo.
+
+En los encuentros de otros clubes, una discrepancia de fecha o de nombre
+requiere el mismo marcador y la misma fila en dos lecturas de la FAB. Se
+guarda la ficha validada de la temporada en la caché de Actions. Repetir
+la misma ejecución no añade una observación. Si falta la copia anterior,
+se admiten sólo coincidencias exactas.
+
+- Sólo se corrige una fecha previa de CENTRAL sin hora, hasta siete días,
+  con ambos días ya pasados y sin otro encuentro de esos equipos en el
+  grupo para esa fecha o jornada. Se conservan el identificador y la sede.
+- Los nombres patrocinados admitidos para Puerto Real se limitan a los
+  grupos de 2026/27 enumerados en `scripts/alias_ficha_provincial.py`. Se
+  exigen actas anteriores con dos rivales y al menos una en el mismo grupo.
+  La fecha debe coincidir y los nombres publicados se conservan.
+- Una localía invertida, un cambio simultáneo de fecha y nombre o un
+  tanteo previo distinto requieren revisión. Los partidos del club siguen
+  exigiendo los recibos de CLUB. El registro `PENDIENTE_FICHA` explica
+  cada diferencia del club sin entregar marcadores dudosos.
 
 La web muestra la edición provincial en [Resultados de Cádiz](https://adesa80.com/resultados/cadiz).
 La fecha más reciente de partido y la de publicación de la copia se muestran por separado.
@@ -108,8 +130,8 @@ Los horarios de los workflows usan `timezone: Europe/Madrid`:
 
 | Trabajo | Programación |
 | --- | --- |
-| Calendario provincial | Cada día a las **12:17** y **23:47** |
-| Detector ligero | Cada 10 minutos, de **07:07 a 01:57**, todos los días |
+| Calendario provincial habilitado | Cada día a las **12:17** y **23:47** |
+| Detector con formularios habilitados | Cada 10 minutos, de **07:07 a 01:57**, todos los días |
 | Navegador de resultados | Sólo con formularios habilitados y consultas vencidas |
 | Recuperación general de CLUB | Cada día a las **09:37**, **13:37**, **17:37** y **21:37** |
 | Ficha de CLUB durante una jornada | Comprobación cada **15 minutos de 08:07 a 01:52**, si hay un partido en su ventana y acceso reciente a la ficha |

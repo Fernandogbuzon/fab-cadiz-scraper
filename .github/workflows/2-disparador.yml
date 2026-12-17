@@ -19,6 +19,9 @@ concurrency:
 
 jobs:
   detectar-y-scrapear:
+    # Sin formularios el recuento SQLite se puede pedir manualmente. El turno
+    # 3 conserva su propia agenda, sin necesitar estos recuentos cada 10 min.
+    if: github.event_name == 'workflow_dispatch' || vars.FAB_FORMULARIOS_AUTORIZADOS == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:

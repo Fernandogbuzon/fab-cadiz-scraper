@@ -53,6 +53,34 @@ class PublicacionWorkflow(unittest.TestCase):
         self.assertNotIn('contents: write', lector + llamada + preparador)
         self.assertIn('uses: ./.github/workflows/publicar-edicion-provincial.yml', publicador)
 
+    def test_no_hay_consulta_programada_de_calendario_ni_recuento_inutil_en_modo_ficha(self):
+        for workflow in (FLUJO, FLUJO.with_name("2-disparador.yml")):
+            condicion = workflow.read_text().split("jobs:", 1)[1].split("runs-on:", 1)[0]
+            self.assertIn("github.event_name == 'workflow_dispatch'", condicion)
+            self.assertIn("vars.FAB_FORMULARIOS_AUTORIZADOS == '1'", condicion)
+        self.assertIn("vars.FAB_CALENDARIO_AUTOMATICO == '1'", FLUJO.read_text())
+        self.assertIn("schedule:", RAPIDO.read_text())
+        self.assertIn("steps.pausa.outputs.permitido == 'true'", RAPIDO.read_text())
+
+    def test_cache_de_la_ficha_solo_admite_otro_turno_y_respeta_la_temporada(self):
+        codigo = PREPARADOR.read_text()
+        self.assertIn("steps.previa.outputs.cache-hit == 'false'", codigo)
+        self.assertEqual(codigo.count("key: ficha-cadiz-v1-${{ steps.configuracion.outputs.temporada }}-${{ github.run_id }}"), 2)
+        self.assertIn("steps.aplicar_ficha.outcome == 'success' && steps.previa.outputs.cache-hit != 'true'", codigo)
+        paso = codigo.split("id: aplicar_ficha", 1)[1].split("      - name:", 1)[0]
+        shell = textwrap.dedent(paso.split("run: |", 1)[1])
+        with tempfile.TemporaryDirectory() as carpeta:
+            for otra, existe, esperado in (("false", True, False), ("true", False, False), ("true", True, True)):
+                ruta = Path(carpeta) / ".ficha-anterior.json"
+                if existe:
+                    ruta.write_text("test")
+                else:
+                    ruta.unlink(missing_ok=True)
+                salida = subprocess.run(["bash", "-eu", "-c", 'python3() { echo "$@"; }\n' + shell],
+                                        cwd=carpeta, env=dict(os.environ, OTRA_LECTURA=otra, RUNNER_TEMP=carpeta),
+                                        text=True, capture_output=True, check=True)
+                self.assertEqual("--anterior .ficha-anterior.json" in salida.stdout, esperado)
+
     def test_la_ficha_guardada_solo_publica_los_recibos_confirmados_por_club(self):
         lectura, resto = MANUAL.read_text().split('  preparar-web:\n', 1)
         llamada, publicador = resto.split('  publicar-web:\n', 1)
