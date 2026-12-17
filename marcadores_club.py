@@ -157,6 +157,10 @@ def extraer_ficha_club(pagina, club, *, copia_manual=False, conservar_nodos=Fals
                     if not del_club:
                         otras_filas.append(partido)
                         continue
+                    if url_ficha and not copia_manual:
+                        hora = celdas[4].xpath("string(./strong/br[1]/following-sibling::text()[1])").strip()
+                        if re.fullmatch(r"(?:[01]?[0-9]|2[0-3]):[0-5][0-9]", hora):
+                            partido["hora"] = hora
                     if not completos and any(t not in ("", "-") for t in (ml, mv)):
                         partido["tanteo_parcial"] = True
                     if conservar_nodos and completos:
@@ -352,7 +356,7 @@ def entregar_coincidencias(candidatos, filas, fuente, publicar, errores, *, conf
 
 
 async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=False, agenda=None, carpeta_d1=None,
-                    recibos_web=None, partidos_ficha=None):
+                    recibos_web=None, partidos_ficha=None, citas_ficha=None):
     urls = defaultdict(list)
     for url in config["competitions"]:
         forma = urlsplit(url)
@@ -389,6 +393,9 @@ async def recuperar(partidos, config, leer, publicar, *, turno=None, solo_ficha=
                 agenda.ficha_disponible(utc_now())
             if partidos_ficha is not None:
                 partidos_ficha.extend(partidos_de_otros_clubes(otros_equipos, urls, config["season"]))
+            if citas_ficha is not None:
+                from scripts.horarios_ficha import observaciones
+                citas_ficha.extend(observaciones(por_grupo, config, utc_now()))
     guardados = 0
     pendientes = {}
     for contexto, candidatos in grupos.items():
@@ -530,6 +537,8 @@ async def main(comprobar=False):
         recibos_web = [] if destino_web else None
         destino_ficha = os.environ.get("FAB_FICHA_PROVINCIAL")
         partidos_ficha = [] if destino_ficha else None
+        destino_citas = os.environ.get("FAB_CITAS_FICHA")
+        citas = [] if destino_citas else None
         try:
             carpeta_d1 = None
             if os.environ.get("FAB_D1_MARCADORES") == "1":
@@ -540,7 +549,7 @@ async def main(comprobar=False):
             solo_ficha = ritmo in ("rapido", "reanudar") or os.environ.get("FAB_SOLO_VISIBLES") == "1"
             errores = await recuperar(partidos, config, leer, api_club, solo_ficha=solo_ficha,
                                       agenda=None if rapido else agenda, carpeta_d1=carpeta_d1, recibos_web=recibos_web,
-                                      partidos_ficha=partidos_ficha)
+                                      partidos_ficha=partidos_ficha, citas_ficha=citas)
             for error in errores:
                 if isinstance(error, FuenteRestringida):
                     raise error
@@ -559,6 +568,10 @@ async def main(comprobar=False):
                         salida.write("recibos_web=true\n")
     if errores:
         raise RuntimeError("\n".join(map(str, errores)))
+    if citas and len(citas) <= 500:
+        with Path(destino_citas).open("x", encoding="utf-8") as salida:
+            json.dump({"temporada": config["season"], "citas": citas}, salida)
+        print(f"Agenda de ADESA para cotejo: {len(citas)} citas, {sum('hora' in c for c in citas)} con hora.")
     if partidos_ficha:
         lote = {"version": 1, "temporada": config["season"], "fuente": config["club_results_url"], "partidos": partidos_ficha}
         datos = json.dumps(lote, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
